@@ -153,6 +153,81 @@ class InvoiceWorkflowTest(unittest.TestCase):
             values[cell.get('r')] = strings[int(value)] if cell.get('t') == 's' else value
         return values
 
+    def test_screenshot_rows_follow_orders_and_share_evidence(self):
+        name = 'same-shop.png'
+        # Synthetic Agent input: two cards from one shop, with two products in the first card.
+        content = b'shop A: card 1 with product A and B; shop A: card 2 with product C'
+        run, source, _ = self.prepare_mixed({name: content}, {name: 'screenshot'}, {
+            name: {'platform': '演示平台', 'orders': [
+                {'amount': '38.50', 'boundary': '20-150'},
+                {'amount': None, 'boundary': '155-245', 'reason': '卡片未显示可确认的实付金额'},
+            ]},
+        })
+        preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        final = finish(Namespace(run=run, decision='keep'))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        self.assertEqual(final['screenshot_rows'], 2)
+        self.assertEqual(final['counted_orders'], 2)
+        self.assertEqual(final['amounts_to_review'], 1)
+        rows = self.sheet_values(final['workbook'], 2)
+        self.assertNotEqual(rows['A2'], rows['A3'])
+        self.assertEqual(rows['B2'], rows['B3'])
+        self.assertEqual((rows['D2'], rows['D3']), ('正常', '正常'))
+        self.assertEqual((rows['E2'], rows['F2']), ('38.5', '识别正常'))
+        self.assertEqual((rows.get('E3'), rows['F3']), (None, '待人工核实'))
+        self.assertEqual(rows['L2'], rows['L3'])
+        root = Path(final['workbook']).parent
+        evidence = root / final['files'][0]['evidence']
+        self.assertEqual(list(evidence.parent.iterdir()), [evidence])
+        self.assertEqual(evidence.read_bytes(), content)
+        self.assertEqual((source / name).read_bytes(), content)
+
+    def test_uncertain_platform_and_boundaries_keep_source_rows(self):
+        files = {'partial.png': b'unbranded page with one card and incomplete region',
+                 'unreadable.png': b'branded page with unreadable order separators'}
+        run, _, _ = self.prepare_mixed(files, dict.fromkeys(files, 'screenshot'), {
+            'partial.png': {'platform': None, 'orders': [{'amount': '8.00', 'boundary': '20-90'}, None]},
+            'unreadable.png': {'platform': '演示平台', 'orders': None},
+        })
+        preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        final = finish(Namespace(run=run, decision='keep'))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        self.assertEqual(final['screenshot_rows'], 3)
+        self.assertEqual(final['counted_orders'], 1)
+        self.assertEqual(final['parse_failed_screenshots'], 0)
+        rows = self.sheet_values(final['workbook'], 2)
+        self.assertEqual((rows['C2'], rows['D2'], rows['E2']), ('待识别平台', '正常', '8'))
+        self.assertEqual(rows['B2'], rows['B3'])
+        self.assertEqual(rows['L2'], rows['L3'])
+        self.assertEqual(rows['C4'], '演示平台')
+        for row in (3, 4):
+            self.assertEqual(rows[f'D{row}'], '待人工拆分')
+            self.assertIsNone(rows.get(f'E{row}'))
+            self.assertEqual(rows[f'F{row}'], '不适用')
+            self.assertEqual(rows[f'K{row}'], '否')
+        root = Path(final['workbook']).parent
+        for item in final['files']:
+            self.assertEqual((root / item['evidence']).read_bytes(), files[item['source']])
+
+    def test_partial_screenshot_duplicate_keeps_platform_and_blocks_deduplication(self):
+        files = dict.fromkeys(('first.png', 'second.png'), b'identical partial screenshots')
+        record = {'platform': '演示平台', 'orders': [{'amount': '5.00', 'boundary': '20-90'}, None]}
+        run, source, _ = self.prepare_mixed(files, dict.fromkeys(files, 'screenshot'),
+                                            dict.fromkeys(files, record))
+        preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        final = finish(Namespace(run=run, decision='deduplicate'))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        self.assertEqual(final['parse_failed_screenshots'], 0)
+        self.assertEqual(final['screenshot_rows'], 4)
+        self.assertEqual(final['counted_orders'], 0)
+        group, = final['duplicate_groups']
+        self.assertIn('组内截图无法确认订单拆分，待人工核实', group['conflict_reasons'])
+        self.assertIsNone(group['representative'])
+        self.assertEqual(group['removed_evidence'], 0)
+        rows = self.sheet_values(final['workbook'], 2)
+        self.assertTrue(all(rows[f'C{row}'] == '演示平台' for row in range(2, 6)))
+        self.assertEqual({name: (source / name).read_bytes() for name in files}, files)
+
     def test_parse_failures_are_isolated_and_partial_orders_survive(self):
         records = {
             'bad.png': {'platform': '演示平台', 'orders': {}},

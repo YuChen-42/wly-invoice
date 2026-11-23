@@ -241,7 +241,8 @@ def parse_screenshot(entry, record):
         return
     if not isinstance(orders, list) or not orders:
         raise ValueError('订单结构无法解析: orders 必须为非空列表或 null')
-    entry['orders'] = [parse_order(entry, order, index) for index, order in enumerate(orders, 1)]
+    entry['orders'] = [None if order is None else parse_order(entry, order, index)
+                       for index, order in enumerate(orders, 1)]
     if not any(entry['orders']):
         entry['orders'] = None
 
@@ -343,10 +344,10 @@ def conflict_reasons(kind, members, *, legacy=False):
     counts = {None if rows is None else len(rows) for rows in orders}
     if len(counts) > 1:
         return [*reasons, '订单数量或拆分状态不一致']
-    if orders[0] is None:
-        if not legacy:
-            reasons.append('组内截图无法确认订单拆分，待人工核实')
+    if orders[0] is None and legacy:
         return reasons
+    if any(None in (rows or [None]) for rows in orders):
+        return [*reasons, '组内截图无法确认订单拆分，待人工核实']
     if any([row['boundary'] for row in rows] != [row['boundary'] for row in orders[0]]
            for rows in orders[1:]):
         reasons.append('订单拆分边界不一致')
