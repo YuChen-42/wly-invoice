@@ -1,15 +1,20 @@
 from argparse import Namespace
+from io import BytesIO
 from pathlib import Path
+import os
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+from xml.etree import ElementTree
 from zipfile import ZipFile
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'wly-invoice-organization' / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 
-from invoice import finish, prepare, preview, read_json, save_json, scan, verify
+from invoice import digest, finish, prepare, preview, read_json, save_json, scan, verify
+from workbook import write_workbook
 
 
 class InvoiceWorkflowTest(unittest.TestCase):
@@ -119,6 +124,213 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertTrue(next(item for item in final['files'] if item['source'] == 'b.png')['evidence'])
         verify(Namespace(run=run))
         self.assert_originals_unchanged()
+
+    def prepare_mixed(self, files, kinds, parsed):
+        source = self.root / 'mixed-input'
+        source.mkdir()
+        for name, data in files.items():
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        run = self.root / 'mixed-run'
+        manifest = scan(Namespace(input=source, run=run, output_parent=self.root / 'mixed-output'))
+        ids = {entry['path']: entry['id'] for entry in manifest['files']}
+        save_json(run / 'classification.json', {ids[name]: {'kind': kind}
+                                                 for name, kind in kinds.items()})
+        prepared = prepare(Namespace(run=run, classification=run / 'classification.json'))
+        save_json(run / 'parsed.json', {ids[name]: record for name, record in parsed.items()})
+        return run, source, prepared
+
+    def sheet_values(self, path, sheet_number):
+        ns = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+        with ZipFile(path) as archive:
+            strings = [node.findtext(f'{ns}t') for node in
+                       ElementTree.fromstring(archive.read('xl/sharedStrings.xml'))]
+            sheet = ElementTree.fromstring(archive.read(f'xl/worksheets/sheet{sheet_number}.xml'))
+        values = {}
+        for cell in sheet.findall(f'.//{ns}c'):
+            value = cell.findtext(f'{ns}v')
+            values[cell.get('r')] = strings[int(value)] if cell.get('t') == 's' else value
+        return values
+
+    def test_parse_failures_are_isolated_and_partial_orders_survive(self):
+        records = {
+            'bad.png': {'platform': '演示平台', 'orders': {}},
+            'partial.png': {'platform': '演示平台', 'orders': [
+                {'amount': '2.00'}, [], {'amount': '3.00'},
+                {'amount': '不明', 'boundary': '40-50'}]},
+            'bad.pdf': {'number': '00002', 'items': ['演示项目'], 'amount': '不明'},
+            'good.pdf': {'number': '00003', 'items': ['演示项目'], 'amount': '9.00'},
+            'fields.pdf': {'number': '00004', 'amount': '7.00'},
+            'type.pdf': [],
+            'invalid.pdf': {'number': '', 'items': None, 'amount': None},
+        }
+        kinds = {name: 'screenshot' if name.endswith('.png') else 'invoice'
+                 for name in [*records, 'missing.pdf']}
+        files = {name: name.encode() for name in kinds}
+        run, source, _ = self.prepare_mixed(files, kinds, records)
+        initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        final = finish(Namespace(run=run, decision='keep'))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        self.assertEqual(initial['screenshot_rows'], 5)
+        self.assertEqual(final['counted_orders'], 3)
+        self.assertEqual(final['parse_failed_screenshots'], 2)
+        self.assertEqual(final['parse_failed_invoices'], 5)
+        self.assertEqual(final['unique_invoice_numbers'], 1)
+        rows = self.sheet_values(final['workbook'], 2)
+        self.assertEqual(list(rows.values()).count('待人工拆分'), 2)
+        self.assertIn('2', rows.values())
+        self.assertIn('3', rows.values())
+        self.assertEqual(self.sheet_values(final['workbook'], 3)['B4'], '00003')
+        reasons = {item['source']: ' '.join(item['issues']) for item in final['files']}
+        self.assertIn('订单结构无法解析', reasons['bad.png'])
+        self.assertIn('金额格式无法验证', reasons['bad.pdf'])
+        self.assertIn('缺少必要字段', reasons['fields.pdf'])
+        self.assertIn('数据类型不正确', reasons['type.pdf'])
+        self.assertIn('单文件数据验证失败', reasons['invalid.pdf'])
+        self.assertIn('未返回解析结果', reasons['missing.pdf'])
+        for item in final['files']:
+            self.assertTrue(item['evidence'])
+            self.assertEqual((source / item['source']).read_bytes(), files[item['source']])
+
+    def test_unclassified_archives_and_summary(self):
+        files = {'a/same.png': b'first', 'b/same.png': b'first', 'unknown.pdf': b'document',
+                 'other.txt': b'unsupported', 'receipt.png': b'known'}
+        kinds = {'a/same.png': 'unclassified', 'b/same.png': 'unclassified',
+                 'unknown.pdf': 'unclassified', 'receipt.png': 'screenshot'}
+        run, source, _ = self.prepare_mixed(files, kinds, {
+            'receipt.png': {'platform': '演示平台', 'orders': [{'amount': '4.00'}]},
+        })
+        preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        final = finish(Namespace(run=run, decision='deduplicate'))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        self.assertEqual(final['unclassified_files'], 3)
+        self.assertEqual(final['unsupported_files'], 1)
+        self.assertEqual(final['counted_orders'], 1)
+        self.assertEqual(final['invoice_rows'], 0)
+        self.assertEqual(final['duplicate_groups'], [])
+        root = Path(final['workbook']).parent
+        for item in final['files']:
+            if item['source'] in ('receipt.png', 'other.txt'):
+                continue
+            name = Path(item['source']).name
+            self.assertEqual(item['evidence'], f"证据文件/待分类/{item['id']}/{name}")
+            self.assertEqual((root / item['evidence']).read_bytes(), files[item['source']])
+        self.assertEqual(self.sheet_values(final['workbook'], 4)['B1'], '原始文件名')
+        self.assertEqual(self.sheet_values(final['workbook'], 4)['B2'], 'same.png')
+        self.assertEqual(self.sheet_values(final['workbook'], 4)['B3'], 'same.png')
+        summary = self.sheet_values(final['workbook'], 1)
+        self.assertEqual([summary[f'C{row}'] for row in range(36, 41)], ['3', '0', '0', '1', '0'])
+        with ZipFile(final['workbook']) as workbook:
+            self.assertIn('证据文件\\待分类\\SRC-001\\same.png'.encode(),
+                          workbook.read('xl/worksheets/_rels/sheet4.xml.rels'))
+            self.assertIn(b'FFD5DEE8', workbook.read('xl/styles.xml'))
+            self.assertIn(b'FFFFF2CC', workbook.read('xl/styles.xml'))
+            self.assertIn(b'FFFCE8D5', workbook.read('xl/styles.xml'))
+            self.assertIn(b'dataValidation', workbook.read('xl/worksheets/sheet2.xml'))
+            self.assertIn(b'conditionalFormatting', workbook.read('xl/worksheets/sheet3.xml'))
+        self.assertEqual({name: (source / name).read_bytes() for name in files}, files)
+
+    def test_bad_screenshot_group_and_numberless_invoices_are_protected(self):
+        files = {'ok.png': b'same', 'error.png': b'same', 'one.pdf': b'one', 'two.pdf': b'two'}
+        run, source, _ = self.prepare_mixed(files, {
+            'ok.png': 'screenshot', 'error.png': 'screenshot', 'one.pdf': 'invoice', 'two.pdf': 'invoice',
+        }, {
+            'ok.png': {'platform': '演示平台', 'orders': [{'amount': '10.00'}]},
+            'one.pdf': {'number': None, 'items': ['项目'], 'amount': '10.00'},
+            'two.pdf': {'number': None, 'items': ['项目'], 'amount': '10.00'},
+        })
+        preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        final = finish(Namespace(run=run, decision='deduplicate'))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        self.assertEqual(len(final['duplicate_groups']), 1)
+        group = final['duplicate_groups'][0]
+        self.assertIn('解析失败', ' '.join(group['conflict_reasons']))
+        self.assertIsNone(group['representative'])
+        self.assertEqual(group['removed_evidence'], 0)
+        self.assertEqual(final['counted_orders'], 0)
+        self.assertEqual(final['unique_invoice_numbers'], 0)
+        self.assertTrue(all(item['evidence'] for item in final['files']))
+        self.assertEqual({name: (source / name).read_bytes() for name in files}, files)
+
+    def test_corrupt_payload_is_global_and_retryable(self):
+        run, _, prepared = self.prepare_mixed({'one.pdf': b'synthetic'}, {'one.pdf': 'invoice'},
+                                              {'one.pdf': {'number': None, 'items': None, 'amount': None}})
+        parsed = run / 'parsed.json'
+        valid = parsed.read_bytes()
+        for invalid in ('{', '[]', '{"UNKNOWN":{}}'):
+            parsed.write_text(invalid, encoding='utf-8')
+            with self.assertRaises(ValueError):
+                preview(Namespace(run=run, parsed=parsed))
+            self.assertFalse(Path(prepared['output']).exists())
+        parsed.write_bytes(valid)
+        self.assertEqual(preview(Namespace(run=run, parsed=parsed))['invoice_rows'], 1)
+
+    def test_copy_failure_is_visible_and_verify_checks_original_content(self):
+        run, source, _ = self.prepare_mixed({'unknown.pdf': b'12345'}, {'unknown.pdf': 'unclassified'}, {})
+        with patch('invoice.input_file', side_effect=OSError('模拟复制失败')):
+            preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        final = finish(Namespace(run=run, decision='keep'))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        self.assertEqual(final['evidence_copy_failures'], 1)
+        self.assertEqual(final['files'][0]['status'], '证据复制失败')
+        self.assertIsNone(final['files'][0]['evidence'])
+        self.assertEqual(self.sheet_values(final['workbook'], 4)['G2'], '证据不可用')
+        with ZipFile(final['workbook']) as workbook:
+            self.assertNotIn(b'<hyperlink ', workbook.read('xl/worksheets/sheet4.xml'))
+        original = source / 'unknown.pdf'
+        before = original.stat()
+        original.write_bytes(b'54321')
+        os.utime(original, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with self.assertRaisesRegex(ValueError, '原始输入'):
+            verify(Namespace(run=run))
+
+    def test_verify_rejects_wrong_source_links_and_missing_notes(self):
+        run, _, _ = self.prepare_mixed(
+            {'receipt.png': b'receipt', 'unknown.pdf': b'document'},
+            {'receipt.png': 'screenshot', 'unknown.pdf': 'unclassified'},
+            {},
+        )
+        initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        workbook = Path(initial['workbook'])
+        original = workbook.read_bytes()
+        for part, before, after, message in [
+            ('xl/worksheets/_rels/sheet4.xml.rels', b'unknown.pdf', b'wrong.pdf', '链接'),
+            ('xl/comments1.xml', b'ref="L2"', b'ref="L3"', 'Notes'),
+            ('xl/workbook.xml', '待分类文件'.encode(), '其他'.encode(), '工作表'),
+        ]:
+            with self.subTest(part=part):
+                with ZipFile(BytesIO(original)) as source, ZipFile(workbook, 'w') as target:
+                    for name in source.namelist():
+                        data = source.read(name)
+                        if name == part:
+                            self.assertIn(before, data)
+                            data = data.replace(before, after)
+                        target.writestr(name, data)
+                with self.assertRaisesRegex(ValueError, message):
+                    verify(Namespace(run=run))
+        workbook.write_bytes(original)
+        self.assertEqual(verify(Namespace(run=run)), initial)
+        next(Path(initial['workbook']).parent.rglob('unknown.pdf')).unlink()
+        with self.assertRaisesRegex(ValueError, '证据文件'):
+            verify(Namespace(run=run))
+
+    def test_previous_three_sheet_preview_can_still_be_finalized(self):
+        run, _, _ = self.prepare_mixed(
+            {'old.pdf': b'synthetic'}, {'old.pdf': 'unclassified'}, {})
+        initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        workbook = Path(initial['workbook'])
+        state = read_json(run / 'result.json')
+        entry = state['files'][0]
+        (workbook.parent / entry.pop('evidence')).unlink()
+        write_workbook(workbook, {**state, 'layout_version': 1})
+        state.pop('layout_version')
+        state['workbook_sha256'] = digest(workbook)
+        save_json(run / 'result.json', state)
+        final = finish(Namespace(run=run, decision='keep'))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        with ZipFile(workbook) as archive:
+            self.assertNotIn('xl/worksheets/sheet4.xml', archive.namelist())
 
 
 if __name__ == '__main__':

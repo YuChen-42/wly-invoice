@@ -1,6 +1,7 @@
 from collections import Counter
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+from xlsxwriter.utility import xl_col_to_name
 
 import xlsxwriter
 
@@ -11,6 +12,15 @@ SCREEN = ('记录编号', '来源文件编号', '平台名称', '订单拆分状
 INVOICE = ('记录编号', '发票号码', '项目名称', '价税合计（小写）', '解析状态',
            '是否重复', '重复组编号', '重复处理结果', '源文件', '初始号码',
            '初始项目', '初始合计', '号码计数', '归档时重复组', '发票号码键')
+UNCLASSIFIED = ('来源文件编号', '原始文件名', '文件格式', '文件大小', '分类状态', '异常原因', '源文件')
+SHEET_NAMES = ('统计总览', '截图订单明细', '标准发票明细', '待分类文件')
+FILE_METRICS = (
+    ('unclassified_files', '待分类文件数量'),
+    ('parse_failed_screenshots', '解析失败截图数量'),
+    ('parse_failed_invoices', '解析失败发票数量'),
+    ('unsupported_files', '不支持格式数量'),
+    ('evidence_copy_failures', '证据复制失败数量'),
+)
 STATES = ('需要替票', '待确认', '无需替票')
 MONEY = '#,##0.00'
 BLUE = '#253D59'
@@ -36,6 +46,7 @@ def formats(book):
         'text': {'num_format': '@'},
         'money': {'num_format': MONEY, 'align': 'right'},
         'items': {'num_format': '@', 'text_wrap': True, 'valign': 'top'},
+        'bytes': {'num_format': '#,##0', 'align': 'right'},
     }
     return {
         **{kind: make(**options) for kind, options in column_formats.items()},
@@ -64,6 +75,30 @@ def formats(book):
 
 def number(value):
     return None if value is None else float(value)
+
+
+def file_flags(entry):
+    kind = entry.get('kind')
+    return (kind == 'unclassified', kind == 'screenshot' and entry.get('parse_failed', False),
+            kind == 'invoice' and entry.get('parse_failed', False),
+            entry.get('unsupported', entry.get('issue') == '不支持的文件类型'),
+            entry.get('copy_failed', any(issue.startswith('证据复制失败:') for issue in entry['issues'])))
+
+
+def file_counts(files):
+    counts = Counter()
+    for entry in files:
+        counts.update(key for (key, _), flag in zip(FILE_METRICS, file_flags(entry)) if flag)
+    return {key: counts[key] for key, _ in FILE_METRICS}
+
+
+def screenshot_id(entry, index):
+    source_id = entry['id'].replace('SRC-', 'IMG-')
+    return f"{source_id}-{index if entry['orders'] else 0:02}"
+
+
+def invoice_id(entry):
+    return entry['id'].replace('SRC-', 'INV-')
 
 
 def repeat_state(entry, result):
@@ -129,6 +164,14 @@ def note(ws, row, col, messages):
         ws.write_comment(row, col, '\n'.join(messages)[:1600], {'author': '发票整理'})
 
 
+def source_notes(entry):
+    if entry.get('parse_failed'):
+        failures = [issue for issue in entry['issues'] if issue.startswith('解析失败:')]
+        other = [issue for issue in entry['issues'] if not issue.startswith('解析失败:')]
+        return [f"来源文件编号 {entry['id']}", *failures, *other]
+    return entry['issues']
+
+
 def screenshot_sheet(ws, files, groups, fs):
     rows = [(entry, index, order) for entry in files
             for index, order in enumerate(entry['orders'] or [None], 1)]
@@ -177,7 +220,7 @@ def screenshot_sheet(ws, files, groups, fs):
     })
     for row, (entry, index, order) in enumerate(rows, 1):
         source_id = entry['id'].replace('SRC-', 'IMG-')
-        order_id = f'{source_id}-{index if order else 0:02}'
+        order_id = screenshot_id(entry, index)
         value = number(order['amount']) if order else None
         status = repeat_state(entry, groups)
         count = ('待核实' if status == '冲突待核实' else
@@ -188,14 +231,14 @@ def screenshot_sheet(ws, files, groups, fs):
                 None, platform, value, None, None)
         caches = {
             5: ('不适用' if not order else '待人工核实' if value is None else '识别正常'),
-            14: int(not order),
+            14: 0 if order else 1 / (entry['orders'] or [None]).count(None),
             15: 1 / len(entry['orders'] or [None]) if platform == '待识别平台' else 0,
         }
         write_row(ws, row, data, formulas, caches, cell_styles, fs)
         link(ws, row, 11, entry, fs)
         if order and value is None and order['reason']:
             note(ws, row, 4, [order['reason']])
-        note(ws, row, 9 if status == '冲突待核实' else 11, entry['issues'])
+        note(ws, row, 9 if status == '冲突待核实' else 11, source_notes(entry))
     if not rows:
         write_row(ws, 1, [None] * len(SCREEN), formulas, {5: '', 14: 0, 15: 0}, cell_styles, fs)
     return rows
@@ -240,7 +283,7 @@ def invoice_sheet(ws, files, groups, fs):
     frequencies = Counter(entry['number'] for entry in files if entry['number'] is not None)
     seen = set()
     for row, entry in enumerate(files, 1):
-        identifier = entry['id'].replace('SRC-', 'INV-')
+        identifier = invoice_id(entry)
         invoice_number = entry['number']
         items = '\n'.join(entry['items']) if entry['items'] else None
         value = number(entry['amount'])
@@ -259,10 +302,27 @@ def invoice_sheet(ws, files, groups, fs):
             lines = sum(max(1, (len(item) + 19) // 20) for item in entry['items'])
             ws.set_row(row, min(390, max(26, 17 * lines + 4)))
         link(ws, row, 8, entry, fs)
-        note(ws, row, 7 if status == '冲突待核实' else 8, entry['issues'])
+        note(ws, row, 7 if status == '冲突待核实' else 8, source_notes(entry))
     if not files:
         write_row(ws, 1, [None] * len(INVOICE), formulas,
                   {4: '', 5: '', 6: '', 12: 0, 14: ''}, cell_styles, fs)
+
+
+def unclassified_sheet(ws, files, fs):
+    styles = {3: 'bytes', 5: 'items'}
+    detail_sheet(ws, UNCLASSIFIED, (17, 32, 12, 15, 17, 46, 40),
+                 files, 'UnclassifiedFiles', 0, fs, {}, styles)
+    for row, entry in enumerate(files, 1):
+        reason = '\n'.join(entry['issues'])
+        name = Path(entry['path']).name
+        data = (entry['id'], name, 'PDF' if entry['ext'] == '.pdf' else '图片', entry.get('size'),
+                '待人工分类', reason[:32767], None)
+        write_row(ws, row, data, {}, {}, styles, fs)
+        lines = sum(max(1, (len(line) + 22) // 23) for line in reason.splitlines())
+        ws.set_row(row, min(390, max(26, 17 * lines + 4)))
+        link(ws, row, 6, entry, fs)
+    if not files:
+        write_row(ws, 1, [None] * len(UNCLASSIFIED), {}, {}, styles, fs)
 
 
 def summary_sheet(ws, result, screenshots, orders, invoices, fs):
@@ -325,7 +385,7 @@ def summary_sheet(ws, result, screenshots, orders, invoices, fs):
     metric(22, '需要替票但金额待补齐数量',
            f'=COUNTIFS({eligible},{states},"需要替票",ScreenshotRows[金额识别状态],"待人工核实")', 0)
     metric(23, '截图待人工拆分数量', '=ROUND(SUM(ScreenshotRows[拆分来源计数]),0)',
-           sum(entry['orders'] is None for entry in screenshots))
+           sum(None in (entry['orders'] or [None]) for entry in screenshots))
     metric(24, '平台待识别来源截图数量', '=ROUND(SUM(ScreenshotRows[待识别来源计数]),0)',
            sum(entry['platform'] == '待识别平台' for entry in screenshots))
     metric(25, '发票解析异常数量', '=COUNTIF(InvoiceRows[解析状态],"待人工核实")',
@@ -348,31 +408,44 @@ def summary_sheet(ws, result, screenshots, orders, invoices, fs):
     for row, entry in enumerate(result['files']):
         if not entry.get('evidence'):
             ws.write_string(row, 7, entry['id'])
-    ws.merge_range('B37:C37', '', fs['hint'])
-    ws.set_row(36, 34)
+    hint_row = 37
+    if result.get('layout_version', 2) == 2:
+        counts = file_counts(result['files'])
+        ws.set_column(8, 8 + len(FILE_METRICS) - 1, 12, None, {'hidden': True})
+        for row, entry in enumerate(result['files']):
+            for col, flag in enumerate(file_flags(entry), 8):
+                ws.write_number(row, col, int(flag))
+        last = max(1, len(result['files']))
+        for row, (key, label) in enumerate(FILE_METRICS, 36):
+            column = xl_col_to_name(row - 36 + 8)
+            metric(row, label, f'=SUM(${column}$1:${column}${last})', counts[key])
+        hint_row += len(FILE_METRICS)
+    ws.merge_range(f'B{hint_row}:C{hint_row}', '', fs['hint'])
+    ws.set_row(hint_row - 1, 34)
     hint = '存在待选择、缺失金额、待拆分截图或冲突，已识别金额尚未完整。'
     ready = '替票总金额随明细的状态与金额更新。'
-    ws.write_formula('B37', f'=IF(OR(C18>0,C21>0,C23>0,C31>0),"{hint}","{ready}")',
+    ws.write_formula(f'B{hint_row}', f'=IF(OR(C18>0,C21>0,C23>0,C31>0),"{hint}","{ready}")',
                      fs['hint'], hint if included or screenshots_conflict or conflict_count
-                     or any(entry['orders'] is None for entry in screenshots) else ready)
-    ws.merge_range('B38:C38', '人工修正后，用单元格“新建备注”补充说明。', fs['subtitle'])
+                     or any(None in (entry['orders'] or [None]) for entry in screenshots) else ready)
+    ws.merge_range(f'B{hint_row + 1}:C{hint_row + 1}', '人工修正后，用单元格“新建备注”补充说明。', fs['subtitle'])
     ws.set_portrait()
     ws.fit_to_pages(1, 1)
-    ws.print_area('B2:C38')
+    ws.print_area(f'B2:C{hint_row + 1}')
 
 
 def write_workbook(path, result):
     files = [entry for entry in result['files'] if not entry.get('removed')]
     screenshots = [entry for entry in files if entry.get('kind') == 'screenshot']
     invoices = [entry for entry in files if entry.get('kind') == 'invoice']
+    unclassified = [entry for entry in files if entry.get('kind') == 'unclassified']
     groups = {group['id']: group for group in result['groups']}
     with xlsxwriter.Workbook(path, {'strings_to_formulas': False, 'strings_to_urls': False}) as book:
         book.set_calc_mode('auto')
         fs = formats(book)
-        summary = book.add_worksheet('统计总览')
-        screenshots_sheet = book.add_worksheet('截图订单明细')
-        invoices_sheet = book.add_worksheet('标准发票明细')
+        summary, screenshots_sheet, invoices_sheet = (book.add_worksheet(name) for name in SHEET_NAMES[:3])
         orders = screenshot_sheet(screenshots_sheet, screenshots, groups, fs)
         invoice_sheet(invoices_sheet, invoices, groups, fs)
+        if result.get('layout_version', 2) == 2:
+            unclassified_sheet(book.add_worksheet(SHEET_NAMES[3]), unclassified, fs)
         summary_sheet(summary, result, screenshots, orders, invoices, fs)
         summary.activate()
