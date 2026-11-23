@@ -79,13 +79,19 @@
 
 `parsed.json` 使用 `prepare` 中的截图和标准发票 ID。截图提供 `platform`、`orders`，发票提供 `number`、`items`、`amount`。已确认的订单按原顺序提供 `amount` 和可确认的 `boundary`。边界可用从顶部开始的像素纵坐标范围表示，例如 `80-244`。金额使用 JSON 数字、十进制定点字符串或 `null`，发票号码用字符串保留前导零。应明确填入未知字段的 `null` 值，可加 `reason` 说明原因。整张截图无法确认订单拆分时将 `orders` 设为 `null`；只有部分边界无法确认时，保留已确认订单，并在不确定位置用 `null` 表示待人工拆分片段。
 
+已确认的截图订单可提供 `merchant`（店铺名称字符串）和 `products`（按画面顺序排列的商品名称字符串列表）。可确认几个商品就填写几个。名称无法确认时将对应字段设为 `null` 或省略，工作簿留空。
+
 缺少文件解析结果或单条数据不合法时，脚本记录原因并继续其他文件。缺少字段、数据类型错误、金额格式错误和订单结构错误分别报告。JSON 损坏、顶层结构无效或出现清单之外的 ID 时，先修正 JSON，然后重试该阶段。待分类 ID 不写入解析结果。
 
 ```json
 {
   "SRC-001": {
     "platform": "淘宝",
-    "orders": [{"amount": "38.50"}, null, {"amount": null, "reason": "无法确认实付金额"}]
+    "orders": [
+      {"amount": "38.50", "merchant": "示例店铺", "products": ["文件夹", "笔记本"]},
+      null,
+      {"amount": null, "reason": "无法确认实付金额", "merchant": null, "products": null}
+    ]
   },
   "SRC-002": {
     "number": "00123456789012345678",

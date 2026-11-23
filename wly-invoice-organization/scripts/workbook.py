@@ -9,11 +9,13 @@ import xlsxwriter
 SCREEN = ('记录编号', '来源文件编号', '平台名称', '订单拆分状态', '实际支付金额',
           '金额识别状态', '替票状态', '是否重复', '重复组编号', '重复处理结果',
           '统计计入', '源文件', '初始平台', '初始金额', '拆分来源计数', '待识别来源计数')
+SCREEN_ORDER_NAMES = ('店铺名称', '商品名称')
 INVOICE = ('记录编号', '发票号码', '项目名称', '价税合计（小写）', '解析状态',
            '是否重复', '重复组编号', '重复处理结果', '源文件', '初始号码',
            '初始项目', '初始合计', '号码计数', '归档时重复组', '发票号码键')
 UNCLASSIFIED = ('来源文件编号', '原始文件名', '文件格式', '文件大小', '分类状态', '异常原因', '源文件')
 SHEET_NAMES = ('统计总览', '截图订单明细', '标准发票明细', '待分类文件')
+LAYOUT_VERSION = 3
 FILE_METRICS = (
     ('unclassified_files', '待分类文件数量'),
     ('parse_failed_screenshots', '解析失败截图数量'),
@@ -97,6 +99,16 @@ def screenshot_id(entry, index):
     return f"{source_id}-{index if entry['orders'] else 0:02}"
 
 
+def screenshot_headers(layout_version):
+    return SCREEN[:12] + SCREEN_ORDER_NAMES + SCREEN[12:] if layout_version >= 3 else SCREEN
+
+
+def screenshot_order_names(order):
+    order = order or {}
+    products = '\n'.join(order.get('products') or ())
+    return order.get('merchant'), products[:32767] or None
+
+
 def invoice_id(entry):
     return entry['id'].replace('SRC-', 'INV-')
 
@@ -140,6 +152,8 @@ def write_row(ws, row, data, formulas, caches, styles, fs):
             # written here with a cached value needs the same OOXML reference syntax.
             formula = formulas[index].replace('[@[', '[[#This Row],[')
             ws.write_formula(row, index, formula, cell_format, caches[index])
+        elif isinstance(value, str):
+            ws.write_string(row, index, value, cell_format)
         else:
             # The format also writes a blank cell when no value is available.
             ws.write(row, index, value, cell_format)
@@ -172,23 +186,33 @@ def source_notes(entry):
     return entry['issues']
 
 
-def screenshot_sheet(ws, files, groups, fs):
+def screenshot_sheet(ws, files, groups, fs, layout_version):
     rows = [(entry, index, order) for entry in files
             for index, order in enumerate(entry['orders'] or [None], 1)]
+    headers = screenshot_headers(layout_version)
+    show_names = layout_version >= 3
+    widths = (17, 16, 14, 18, 17, 18, 15, 12, 17, 22, 12, 32)
+    cell_styles = {4: 'money'}
+    if show_names:
+        widths += (28, 44)
+        cell_styles.update({12: 'items', 13: 'items'})
+    initial_platform = xl_col_to_name(len(widths))
+    initial_amount = xl_col_to_name(len(widths) + 1)
+    split_count = len(widths) + 2
+    unidentified_count = len(widths) + 3
     formulas = {
         5: '=IF([@[记录编号]]="","",IF([@[订单拆分状态]]="待人工拆分","不适用",'
            'IF(NOT(ISNUMBER([@[实际支付金额]])),"待人工核实",'
            'IF(NOT(ISNUMBER([@[初始金额]])),"人工已补齐",'
            'IF([@[实际支付金额]]=[@[初始金额]],"识别正常","人工已修正")))))',
-        14: '=IF(OR([@[来源文件编号]]="",[@[订单拆分状态]]<>"待人工拆分"),0,'
+        split_count: '=IF(OR([@[来源文件编号]]="",[@[订单拆分状态]]<>"待人工拆分"),0,'
             '1/COUNTIFS(ScreenshotRows[来源文件编号],[@[来源文件编号]],'
             'ScreenshotRows[订单拆分状态],"待人工拆分"))',
-        15: '=IF(OR([@[来源文件编号]]="",[@[平台名称]]<>"待识别平台"),0,'
+        unidentified_count: '=IF(OR([@[来源文件编号]]="",[@[平台名称]]<>"待识别平台"),0,'
             '1/COUNTIFS(ScreenshotRows[来源文件编号],[@[来源文件编号]],'
             'ScreenshotRows[平台名称],"待识别平台"))',
     }
-    cell_styles = {4: 'money'}
-    detail_sheet(ws, SCREEN, (17, 16, 14, 18, 17, 18, 15, 12, 17, 22, 12, 32),
+    detail_sheet(ws, headers, widths,
                  rows, 'ScreenshotRows', 3, fs, formulas, cell_styles)
     width = max(1, min(len(rows) + 1000, 1048575))
     ws.data_validation(1, 6, width, 6, {
@@ -196,8 +220,8 @@ def screenshot_sheet(ws, files, groups, fs):
         'error_title': '请选择一个替票状态', 'error_message': '请使用下拉列表中的选项，或留空。',
     })
     for col, condition in [
-        (2, '=AND($A2<>"",$C2<>$M2)'),
-        (4, '=AND($A2<>"",OR(ISNUMBER($E2)<>ISNUMBER($N2),$E2<>$N2))'),
+        (2, f'=AND($A2<>"",$C2<>${initial_platform}2)'),
+        (4, f'=AND($A2<>"",OR(ISNUMBER($E2)<>ISNUMBER(${initial_amount}2),$E2<>${initial_amount}2))'),
         (6, '=AND($A2<>"",$G2<>"")'),
     ]:
         ws.conditional_format(1, col, width, col, {'type': 'formula', 'criteria': condition,
@@ -226,21 +250,30 @@ def screenshot_sheet(ws, files, groups, fs):
         count = ('待核实' if status == '冲突待核实' else
                  '是' if order and entry.get('representative', True) else '否')
         platform = entry['platform']
+        names = screenshot_order_names(order) if show_names else ()
         data = (order_id, source_id, platform, '正常' if order else '待人工拆分', value, None,
                 None, '是' if entry.get('group') else '否', entry.get('group'), status, count,
-                None, platform, value, None, None)
+                None, *names, platform, value, None, None)
         caches = {
             5: ('不适用' if not order else '待人工核实' if value is None else '识别正常'),
-            14: 0 if order else 1 / (entry['orders'] or [None]).count(None),
-            15: 1 / len(entry['orders'] or [None]) if platform == '待识别平台' else 0,
+            split_count: 0 if order else 1 / (entry['orders'] or [None]).count(None),
+            unidentified_count: 1 / len(entry['orders'] or [None]) if platform == '待识别平台' else 0,
         }
         write_row(ws, row, data, formulas, caches, cell_styles, fs)
+        if any(names):
+            height = 26
+            for name, chars in zip(names, (13, 20)):
+                lines = (name or '').split('\n')
+                count = sum(max(1, (len(line) + chars - 1) // chars) for line in lines)
+                height = max(height, 17 * count + 4)
+            ws.set_row(row, min(390, height))
         link(ws, row, 11, entry, fs)
         if order and value is None and order['reason']:
             note(ws, row, 4, [order['reason']])
         note(ws, row, 9 if status == '冲突待核实' else 11, source_notes(entry))
     if not rows:
-        write_row(ws, 1, [None] * len(SCREEN), formulas, {5: '', 14: 0, 15: 0}, cell_styles, fs)
+        write_row(ws, 1, [None] * len(headers), formulas,
+                  {5: '', split_count: 0, unidentified_count: 0}, cell_styles, fs)
     return rows
 
 
@@ -409,7 +442,7 @@ def summary_sheet(ws, result, screenshots, orders, invoices, fs):
         if not entry.get('evidence'):
             ws.write_string(row, 7, entry['id'])
     hint_row = 37
-    if result.get('layout_version', 2) == 2:
+    if result.get('layout_version', LAYOUT_VERSION) >= 2:
         counts = file_counts(result['files'])
         ws.set_column(8, 8 + len(FILE_METRICS) - 1, 12, None, {'hidden': True})
         for row, entry in enumerate(result['files']):
@@ -434,6 +467,7 @@ def summary_sheet(ws, result, screenshots, orders, invoices, fs):
 
 
 def write_workbook(path, result):
+    layout_version = result.get('layout_version', LAYOUT_VERSION)
     files = [entry for entry in result['files'] if not entry.get('removed')]
     screenshots = [entry for entry in files if entry.get('kind') == 'screenshot']
     invoices = [entry for entry in files if entry.get('kind') == 'invoice']
@@ -443,9 +477,9 @@ def write_workbook(path, result):
         book.set_calc_mode('auto')
         fs = formats(book)
         summary, screenshots_sheet, invoices_sheet = (book.add_worksheet(name) for name in SHEET_NAMES[:3])
-        orders = screenshot_sheet(screenshots_sheet, screenshots, groups, fs)
+        orders = screenshot_sheet(screenshots_sheet, screenshots, groups, fs, layout_version)
         invoice_sheet(invoices_sheet, invoices, groups, fs)
-        if result.get('layout_version', 2) == 2:
+        if layout_version >= 2:
             unclassified_sheet(book.add_worksheet(SHEET_NAMES[3]), unclassified, fs)
         summary_sheet(summary, result, screenshots, orders, invoices, fs)
         summary.activate()
