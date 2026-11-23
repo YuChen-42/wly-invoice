@@ -173,19 +173,21 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertEqual(final['counted_orders'], 2)
         self.assertEqual(final['amounts_to_review'], 1)
         rows = self.sheet_values(final['workbook'], 2)
-        self.assertNotEqual(rows['A2'], rows['A3'])
-        self.assertEqual(rows['B2'], rows['B3'])
-        self.assertEqual((rows['D2'], rows['D3']), ('正常', '正常'))
-        self.assertEqual((rows['E2'], rows['F2']), ('38.5', '识别正常'))
-        self.assertEqual((rows.get('E3'), rows['F3']), (None, '待人工核实'))
-        self.assertEqual(rows['L2'], rows['L3'])
-        self.assertEqual((rows['M1'], rows['N1']), ('店铺名称', '商品名称'))
-        self.assertEqual((rows['M2'], rows['N2']), ('示例店铺', '文件夹\n笔记本'))
-        self.assertEqual((rows.get('M3'), rows.get('N3')), (None, None))
+        self.assertNotEqual(rows['C2'], rows['C3'])
+        self.assertEqual(rows['D2'], rows['D3'])
+        self.assertEqual((rows['F2'], rows['F3']), ('正常', '正常'))
+        self.assertEqual((rows['G2'], rows['H2']), ('38.5', '识别正常'))
+        self.assertEqual((rows.get('G3'), rows['H3']), (None, '待人工核实'))
+        self.assertEqual(rows['N2'], rows['N3'])
+        self.assertEqual((rows['A1'], rows['B1']), ('店铺名称', '商品名称'))
+        self.assertEqual((rows['A2'], rows['B2']), ('示例店铺', '文件夹\n笔记本'))
+        self.assertEqual((rows.get('A3'), rows.get('B3')), (None, None))
         with ZipFile(final['workbook']) as workbook:
             sheet = workbook.read('xl/worksheets/sheet2.xml')
-            self.assertIn(b'$C2&lt;&gt;$O2', sheet)
+            self.assertIn(b'$E2&lt;&gt;$O2', sheet)
+            self.assertIn(b'ISNUMBER($G2)', sheet)
             self.assertIn(b'ISNUMBER($P2)', sheet)
+            self.assertIn(b'<hyperlink ref="N2"', sheet)
         root = Path(final['workbook']).parent
         evidence = root / final['files'][0]['evidence']
         self.assertEqual(list(evidence.parent.iterdir()), [evidence])
@@ -206,16 +208,16 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertEqual(final['counted_orders'], 1)
         self.assertEqual(final['parse_failed_screenshots'], 0)
         rows = self.sheet_values(final['workbook'], 2)
-        self.assertEqual((rows['C2'], rows['D2'], rows['E2']), ('待识别平台', '正常', '8'))
-        self.assertEqual(rows['B2'], rows['B3'])
-        self.assertEqual(rows['L2'], rows['L3'])
-        self.assertEqual(rows['C4'], '演示平台')
+        self.assertEqual((rows['E2'], rows['F2'], rows['G2']), ('待识别平台', '正常', '8'))
+        self.assertEqual(rows['D2'], rows['D3'])
+        self.assertEqual(rows['N2'], rows['N3'])
+        self.assertEqual(rows['E4'], '演示平台')
         for row in (3, 4):
-            self.assertEqual(rows[f'D{row}'], '待人工拆分')
-            self.assertIsNone(rows.get(f'E{row}'))
-            self.assertEqual(rows[f'F{row}'], '不适用')
-            self.assertEqual(rows[f'K{row}'], '否')
-            self.assertEqual((rows.get(f'M{row}'), rows.get(f'N{row}')), (None, None))
+            self.assertEqual(rows[f'F{row}'], '待人工拆分')
+            self.assertIsNone(rows.get(f'G{row}'))
+            self.assertEqual(rows[f'H{row}'], '不适用')
+            self.assertEqual(rows[f'M{row}'], '否')
+            self.assertEqual((rows.get(f'A{row}'), rows.get(f'B{row}')), (None, None))
         root = Path(final['workbook']).parent
         for item in final['files']:
             self.assertEqual((root / item['evidence']).read_bytes(), files[item['source']])
@@ -236,7 +238,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertIsNone(group['representative'])
         self.assertEqual(group['removed_evidence'], 0)
         rows = self.sheet_values(final['workbook'], 2)
-        self.assertTrue(all(rows[f'C{row}'] == '演示平台' for row in range(2, 6)))
+        self.assertTrue(all(rows[f'E{row}'] == '演示平台' for row in range(2, 6)))
         self.assertEqual({name: (source / name).read_bytes() for name in files}, files)
 
     def test_parse_failures_are_isolated_and_partial_orders_survive(self):
@@ -268,7 +270,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertEqual(list(rows.values()).count('待人工拆分'), 2)
         self.assertIn('2', rows.values())
         self.assertIn('3', rows.values())
-        self.assertEqual((rows['M6'], rows['N6']), ('演示店铺', '白纸'))
+        self.assertEqual((rows['A6'], rows['B6']), ('演示店铺', '白纸'))
         self.assertEqual(self.sheet_values(final['workbook'], 3)['B4'], '00003')
         reasons = {item['source']: ' '.join(item['issues']) for item in final['files']}
         self.assertIn('订单结构无法解析', reasons['bad.png'])
@@ -384,7 +386,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
         original = workbook.read_bytes()
         for part, before, after, message in [
             ('xl/worksheets/_rels/sheet4.xml.rels', b'unknown.pdf', b'wrong.pdf', '链接'),
-            ('xl/comments1.xml', b'ref="L2"', b'ref="L3"', 'Notes'),
+            ('xl/comments1.xml', b'ref="N2"', b'ref="N3"', 'Notes'),
             ('xl/workbook.xml', '待分类文件'.encode(), '其他'.encode(), '工作表'),
         ]:
             with self.subTest(part=part):
@@ -441,6 +443,27 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertEqual(self.sheet_values(workbook, 2)['M1'], '初始平台')
         with ZipFile(workbook) as archive:
             self.assertIn('xl/worksheets/sheet4.xml', archive.namelist())
+
+    def test_service_title_and_appended_name_layout(self):
+        run, _, _ = self.prepare_mixed(
+            {'service.png': b'order card with service heading only'}, {'service.png': 'screenshot'},
+            {'service.png': {'platform': '演示平台', 'orders': [
+                {'amount': None, 'merchant': '示例跑腿服务', 'products': None}]}},
+        )
+        initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        workbook = Path(initial['workbook'])
+        current_rows = self.sheet_values(workbook, 2)
+        self.assertEqual((current_rows['A2'], current_rows.get('B2')), ('示例跑腿服务', None))
+        self.assertEqual(current_rows['H2'], '待人工核实')
+        state = read_json(run / 'result.json')
+        state['layout_version'] = 3
+        write_workbook(workbook, state)
+        state['workbook_sha256'] = digest(workbook)
+        save_json(run / 'result.json', state)
+        final = finish(Namespace(run=run, decision='keep'))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        previous_rows = self.sheet_values(workbook, 2)
+        self.assertEqual((previous_rows['M2'], previous_rows.get('N2')), ('示例跑腿服务', None))
 
 
 if __name__ == '__main__':

@@ -15,7 +15,7 @@ INVOICE = ('记录编号', '发票号码', '项目名称', '价税合计（小�
            '初始项目', '初始合计', '号码计数', '归档时重复组', '发票号码键')
 UNCLASSIFIED = ('来源文件编号', '原始文件名', '文件格式', '文件大小', '分类状态', '异常原因', '源文件')
 SHEET_NAMES = ('统计总览', '截图订单明细', '标准发票明细', '待分类文件')
-LAYOUT_VERSION = 3
+LAYOUT_VERSION = 4
 FILE_METRICS = (
     ('unclassified_files', '待分类文件数量'),
     ('parse_failed_screenshots', '解析失败截图数量'),
@@ -100,6 +100,8 @@ def screenshot_id(entry, index):
 
 
 def screenshot_headers(layout_version):
+    if layout_version >= 4:
+        return SCREEN_ORDER_NAMES + SCREEN
     return SCREEN[:12] + SCREEN_ORDER_NAMES + SCREEN[12:] if layout_version >= 3 else SCREEN
 
 
@@ -191,17 +193,21 @@ def screenshot_sheet(ws, files, groups, fs, layout_version):
             for index, order in enumerate(entry['orders'] or [None], 1)]
     headers = screenshot_headers(layout_version)
     show_names = layout_version >= 3
+    names_first = layout_version >= 4
+    offset = len(SCREEN_ORDER_NAMES) if names_first else 0
     widths = (17, 16, 14, 18, 17, 18, 15, 12, 17, 22, 12, 32)
-    cell_styles = {4: 'money'}
+    cell_styles = {4 + offset: 'money'}
     if show_names:
-        widths += (28, 44)
-        cell_styles.update({12: 'items', 13: 'items'})
+        widths = (28, 44) + widths if names_first else widths + (28, 44)
+        cell_styles.update({headers.index(name): 'items' for name in SCREEN_ORDER_NAMES})
     initial_platform = xl_col_to_name(len(widths))
     initial_amount = xl_col_to_name(len(widths) + 1)
     split_count = len(widths) + 2
     unidentified_count = len(widths) + 3
+    amount_status = 5 + offset
+    substitution = 6 + offset
     formulas = {
-        5: '=IF([@[记录编号]]="","",IF([@[订单拆分状态]]="待人工拆分","不适用",'
+        amount_status: '=IF([@[记录编号]]="","",IF([@[订单拆分状态]]="待人工拆分","不适用",'
            'IF(NOT(ISNUMBER([@[实际支付金额]])),"待人工核实",'
            'IF(NOT(ISNUMBER([@[初始金额]])),"人工已补齐",'
            'IF([@[实际支付金额]]=[@[初始金额]],"识别正常","人工已修正")))))',
@@ -215,32 +221,39 @@ def screenshot_sheet(ws, files, groups, fs, layout_version):
     detail_sheet(ws, headers, widths,
                  rows, 'ScreenshotRows', 3, fs, formulas, cell_styles)
     width = max(1, min(len(rows) + 1000, 1048575))
-    ws.data_validation(1, 6, width, 6, {
+    ws.data_validation(1, substitution, width, substitution, {
         'validate': 'list', 'source': list(STATES), 'ignore_blank': True,
         'error_title': '请选择一个替票状态', 'error_message': '请使用下拉列表中的选项，或留空。',
     })
+
+    def ref(index):
+        return f'${xl_col_to_name(index + offset)}2'
+
+    record = ref(0)
+    paid = ref(4)
+    initial_paid = f'${initial_amount}2'
     for col, condition in [
-        (2, f'=AND($A2<>"",$C2<>${initial_platform}2)'),
-        (4, f'=AND($A2<>"",OR(ISNUMBER($E2)<>ISNUMBER(${initial_amount}2),$E2<>${initial_amount}2))'),
-        (6, '=AND($A2<>"",$G2<>"")'),
+        (2, f'=AND({record}<>"",{ref(2)}<>${initial_platform}2)'),
+        (4, f'=AND({record}<>"",OR(ISNUMBER({paid})<>ISNUMBER({initial_paid}),{paid}<>{initial_paid}))'),
+        (6, f'=AND({record}<>"",{ref(6)}<>"")'),
     ]:
-        ws.conditional_format(1, col, width, col, {'type': 'formula', 'criteria': condition,
+        ws.conditional_format(1, col + offset, width, col + offset, {'type': 'formula', 'criteria': condition,
                               'format': fs['edit'], 'stop_if_true': True})
     for state, color in zip((*STATES, ''), ('issue', 'review', 'green', 'empty')):
-        ws.conditional_format(1, 6, width, 6, {
-            'type': 'formula', 'criteria': f'=AND($A2<>"",$G2="{state}")', 'format': fs[color],
+        ws.conditional_format(1, substitution, width, substitution, {
+            'type': 'formula', 'criteria': f'=AND({record}<>"",{ref(6)}="{state}")', 'format': fs[color],
         })
-    ws.conditional_format(1, 7, width, 10, {
-        'type': 'formula', 'criteria': '=$J2="冲突待核实"', 'format': fs['issue'], 'stop_if_true': True,
+    ws.conditional_format(1, 7 + offset, width, 10 + offset, {
+        'type': 'formula', 'criteria': f'={ref(9)}="冲突待核实"', 'format': fs['issue'], 'stop_if_true': True,
     })
-    ws.conditional_format(1, 7, width, 9, {
-        'type': 'formula', 'criteria': '=$H2="是"', 'format': fs['duplicate'],
+    ws.conditional_format(1, 7 + offset, width, 9 + offset, {
+        'type': 'formula', 'criteria': f'={ref(7)}="是"', 'format': fs['duplicate'],
     })
-    ws.conditional_format(1, 3, width, 3, {
-        'type': 'formula', 'criteria': '=$D2="待人工拆分"', 'format': fs['issue'],
+    ws.conditional_format(1, 3 + offset, width, 3 + offset, {
+        'type': 'formula', 'criteria': f'={ref(3)}="待人工拆分"', 'format': fs['issue'],
     })
-    ws.conditional_format(1, 5, width, 5, {
-        'type': 'formula', 'criteria': '=$F2="待人工核实"', 'format': fs['review'],
+    ws.conditional_format(1, amount_status, width, amount_status, {
+        'type': 'formula', 'criteria': f'={ref(5)}="待人工核实"', 'format': fs['review'],
     })
     for row, (entry, index, order) in enumerate(rows, 1):
         source_id = entry['id'].replace('SRC-', 'IMG-')
@@ -251,11 +264,12 @@ def screenshot_sheet(ws, files, groups, fs, layout_version):
                  '是' if order and entry.get('representative', True) else '否')
         platform = entry['platform']
         names = screenshot_order_names(order) if show_names else ()
-        data = (order_id, source_id, platform, '正常' if order else '待人工拆分', value, None,
-                None, '是' if entry.get('group') else '否', entry.get('group'), status, count,
-                None, *names, platform, value, None, None)
+        details = (order_id, source_id, platform, '正常' if order else '待人工拆分', value, None,
+                   None, '是' if entry.get('group') else '否', entry.get('group'), status, count, None)
+        visible = names + details if names_first else details + names
+        data = (*visible, platform, value, None, None)
         caches = {
-            5: ('不适用' if not order else '待人工核实' if value is None else '识别正常'),
+            amount_status: ('不适用' if not order else '待人工核实' if value is None else '识别正常'),
             split_count: 0 if order else 1 / (entry['orders'] or [None]).count(None),
             unidentified_count: 1 / len(entry['orders'] or [None]) if platform == '待识别平台' else 0,
         }
@@ -267,13 +281,13 @@ def screenshot_sheet(ws, files, groups, fs, layout_version):
                 count = sum(max(1, (len(line) + chars - 1) // chars) for line in lines)
                 height = max(height, 17 * count + 4)
             ws.set_row(row, min(390, height))
-        link(ws, row, 11, entry, fs)
+        link(ws, row, 11 + offset, entry, fs)
         if order and value is None and order['reason']:
-            note(ws, row, 4, [order['reason']])
-        note(ws, row, 9 if status == '冲突待核实' else 11, source_notes(entry))
+            note(ws, row, 4 + offset, [order['reason']])
+        note(ws, row, (9 if status == '冲突待核实' else 11) + offset, source_notes(entry))
     if not rows:
         write_row(ws, 1, [None] * len(headers), formulas,
-                  {5: '', split_count: 0, unidentified_count: 0}, cell_styles, fs)
+                  {amount_status: '', split_count: 0, unidentified_count: 0}, cell_styles, fs)
     return rows
 
 

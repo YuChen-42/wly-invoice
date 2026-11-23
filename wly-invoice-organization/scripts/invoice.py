@@ -489,7 +489,8 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
     from xlsxwriter.utility import xl_col_to_name
 
     header = rows.pop('1', {})
-    if [header.get(xl_col_to_name(index)) for index in range(len(headers))] != list(headers):
+    columns = {name: xl_col_to_name(index) for index, name in enumerate(headers)}
+    if [header.get(column) for column in columns.values()] != list(headers):
         raise ValueError(f'{kind} 的工作表字段不符合 Excel 设计')
     table_ref = doc.find(f'{MAIN_NS}tableParts/{MAIN_NS}tablePart')
     if table_ref is None:
@@ -507,7 +508,9 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
         raise ValueError(f'{kind} 缺少条件格式规则')
     if kind == 'screenshot':
         validations = doc.findall(f'{MAIN_NS}dataValidations/{MAIN_NS}dataValidation')
+        substitution_cell = columns['替票状态'] + '2'
         if not any(item.get('type') == 'list'
+                   and (item.get('sqref') or '').split(':', 1)[0] == substitution_cell
                    and (item.findtext(f'{MAIN_NS}formula1') or '').strip('"').split(',') == list(STATES)
                    for item in validations):
             raise ValueError('替票状态下拉框缺失或选项不正确')
@@ -529,14 +532,16 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
             raise ValueError(f'单元格 {address} 有重复证据链接')
         links[address] = relationship['Target'].replace('\\', '/')
 
-    data_rows = {row['A']: (index, row) for index, row in rows.items() if row.get('A')}
-    if data_rows.keys() != expected.keys() or len(data_rows) != sum(bool(row.get('A')) for row in rows.values()):
+    record_col = columns['来源文件编号' if kind == 'unclassified' else '记录编号']
+    data_rows = {row[record_col]: (index, row) for index, row in rows.items() if row.get(record_col)}
+    if (data_rows.keys() != expected.keys()
+            or len(data_rows) != sum(bool(row.get(record_col)) for row in rows.values())):
         raise ValueError(f'{kind} 的工作表记录与来源清单不符')
     expected_links = {}
+    link_col = columns['源文件']
     for record_id, (entry, order) in expected.items():
         index, row = data_rows[record_id]
         conflict = entry.get('group') in group_conflicts
-        link_col = {'screenshot': 'L', 'invoice': 'I', 'unclassified': 'G'}[kind]
         address = link_col + index
         if entry.get('evidence'):
             expected_links[address] = evidence_link_target(entry['evidence'])
@@ -549,16 +554,19 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
                     or row.get('D') != (str(entry['size']) if entry.get('size') is not None else None)):
                 raise ValueError(f'{record_id} 的待分类记录不完整')
             continue
-        note_col = ({'screenshot': 'J', 'invoice': 'H'}[kind] if conflict else link_col)
+        note_col = columns['重复处理结果'] if conflict else link_col
         text = notes.get(note_col + index, '')
         if (entry['issues'] and not text) or (entry.get('parse_failed') and '解析失败:' not in text):
             raise ValueError(f'{record_id} 缺少异常 Notes')
         if kind == 'screenshot':
             included = '待核实' if conflict else '是' if order and entry.get('representative', True) else '否'
-            if row.get('K') != included or row.get('D') != ('正常' if order else '待人工拆分'):
+            if (row.get(columns['统计计入']) != included
+                    or row.get(columns['订单拆分状态']) != ('正常' if order else '待人工拆分')):
                 raise ValueError(f'{record_id} 的订单状态或统计代表关系不符')
-            if SCREEN_ORDER_NAMES[0] in headers and (row.get('M'), row.get('N')) != screenshot_order_names(order):
-                raise ValueError(f'{record_id} 的店铺或商品名称与解析结果不符')
+            if SCREEN_ORDER_NAMES[0] in columns:
+                names = tuple(row.get(columns[name]) for name in SCREEN_ORDER_NAMES)
+                if names != screenshot_order_names(order):
+                    raise ValueError(f'{record_id} 的店铺或商品名称与解析结果不符')
         elif entry.get('parse_failed'):
             if row.get('E') != '待人工核实' or any(row.get(col) is not None for col in ('B', 'C', 'D')):
                 raise ValueError(f'{record_id} 缺少发票解析失败占位记录')
