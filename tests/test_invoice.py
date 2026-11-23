@@ -321,6 +321,39 @@ class InvoiceWorkflowTest(unittest.TestCase):
             self.assertIn(b'conditionalFormatting', workbook.read('xl/worksheets/sheet3.xml'))
         self.assertEqual({name: (source / name).read_bytes() for name in files}, files)
 
+    def test_flight_itineraries_share_standard_invoice_layout(self):
+        itinerary = {'number': '00700000000000000021',
+                     'items': ['甲机场 → 乙机场 → 丙机场'], 'amount': '342.75'}
+        parsed = {
+            'a-ordinary.pdf': {'number': '00064', 'items': ['文具', '办公耗材'], 'amount': '48.30'},
+            'b-itinerary.pdf': itinerary,
+            'c-itinerary-copy.pdf': itinerary,
+            'd-unclear.pdf': {'number': None, 'items': ['乙机场 → 甲机场'],
+                              'amount': None, 'reason': '仅能确认起终点'},
+        }
+        files = {name: f'synthetic file {name}'.encode() for name in parsed}
+        run, _, _ = self.prepare_mixed(files, dict.fromkeys(files, 'invoice'), parsed)
+        preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        final = finish(Namespace(run=run, decision='keep'))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        self.assertEqual(final['invoice_rows'], 4)
+        self.assertEqual(final['unique_invoice_numbers'], 2)
+        group, = final['duplicate_groups']
+        self.assertEqual(group['sources'], ['b-itinerary.pdf', 'c-itinerary-copy.pdf'])
+        self.assertEqual(group['conflict_reasons'], [])
+        rows = self.sheet_values(final['workbook'], 3)
+        self.assertEqual((rows['B1'], rows['C1'], rows['D1']),
+                         ('发票号码', '项目名称', '价税合计（小写）'))
+        self.assertEqual((rows['B2'], rows['C2']), ('00064', '文具\n办公耗材'))
+        self.assertEqual((rows['B3'], rows['C3'], rows['D3'], rows['E3']),
+                         (itinerary['number'], itinerary['items'][0], '342.75', '正常'))
+        self.assertEqual((rows.get('B5'), rows.get('D5'), rows['E5'], rows['F5']),
+                         (None, None, '待人工核实', '待判断'))
+        root = Path(final['workbook']).parent
+        for item in final['files']:
+            self.assertEqual(item['evidence'], f"证据文件/标准发票/{item['source']}")
+            self.assertEqual((root / item['evidence']).read_bytes(), files[item['source']])
+
     def test_bad_screenshot_group_and_numberless_invoices_are_protected(self):
         files = {'ok.png': b'same', 'error.png': b'same', 'one.pdf': b'one', 'two.pdf': b'two'}
         run, source, _ = self.prepare_mixed(files, {
