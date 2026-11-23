@@ -208,6 +208,10 @@ def parse_failure(entry, reason):
     entry['issues'].append(f'解析失败: {reason}')
 
 
+def optional_order_name(value):
+    return (value.strip()[:32767] or None) if isinstance(value, str) else None
+
+
 def parse_order(entry, order, index):
     try:
         if not isinstance(order, dict):
@@ -222,10 +226,18 @@ def parse_order(entry, order, index):
     except ValueError as error:
         parse_failure(entry, f'订单 {index}: {error}')
         # A known boundary still supports one order row, without a guessed amount.
-        return {'amount': None, 'boundary': boundary, 'reason': str(error)} if boundary else None
-    if paid is None or reason:
-        entry['issues'].append(f"订单 {index}: {reason or '金额待人工核实'}")
-    return {'amount': paid, 'boundary': boundary, 'reason': reason}
+        if not boundary:
+            return None
+        paid, reason = None, str(error)
+    else:
+        if paid is None or reason:
+            entry['issues'].append(f"订单 {index}: {reason or '金额待人工核实'}")
+    products = order.get('products')
+    if not isinstance(products, list):
+        products = []
+    names = [name for value in products if (name := optional_order_name(value))]
+    return {'amount': paid, 'boundary': boundary, 'reason': reason,
+            'merchant': optional_order_name(order.get('merchant')), 'products': names or None}
 
 
 def parse_screenshot(entry, record):
@@ -241,7 +253,8 @@ def parse_screenshot(entry, record):
         return
     if not isinstance(orders, list) or not orders:
         raise ValueError('订单结构无法解析: orders 必须为非空列表或 null')
-    entry['orders'] = [parse_order(entry, order, index) for index, order in enumerate(orders, 1)]
+    entry['orders'] = [None if order is None else parse_order(entry, order, index)
+                       for index, order in enumerate(orders, 1)]
     if not any(entry['orders']):
         entry['orders'] = None
 
@@ -343,10 +356,10 @@ def conflict_reasons(kind, members, *, legacy=False):
     counts = {None if rows is None else len(rows) for rows in orders}
     if len(counts) > 1:
         return [*reasons, '订单数量或拆分状态不一致']
-    if orders[0] is None:
-        if not legacy:
-            reasons.append('组内截图无法确认订单拆分，待人工核实')
+    if orders[0] is None and legacy:
         return reasons
+    if any(None in (rows or [None]) for rows in orders):
+        return [*reasons, '组内截图无法确认订单拆分，待人工核实']
     if any([row['boundary'] for row in rows] != [row['boundary'] for row in orders[0]]
            for rows in orders[1:]):
         reasons.append('订单拆分边界不一致')
@@ -472,11 +485,12 @@ def relationship_part(archive, sheet, relationships, reference, kind):
 
 
 def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, expected):
-    from workbook import STATES, evidence_link_target
+    from workbook import SCREEN_ORDER_NAMES, STATES, evidence_link_target, screenshot_order_names
     from xlsxwriter.utility import xl_col_to_name
 
     header = rows.pop('1', {})
-    if [header.get(xl_col_to_name(index)) for index in range(len(headers))] != list(headers):
+    columns = {name: xl_col_to_name(index) for index, name in enumerate(headers)}
+    if [header.get(column) for column in columns.values()] != list(headers):
         raise ValueError(f'{kind} 的工作表字段不符合 Excel 设计')
     table_ref = doc.find(f'{MAIN_NS}tableParts/{MAIN_NS}tablePart')
     if table_ref is None:
@@ -494,7 +508,9 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
         raise ValueError(f'{kind} 缺少条件格式规则')
     if kind == 'screenshot':
         validations = doc.findall(f'{MAIN_NS}dataValidations/{MAIN_NS}dataValidation')
+        substitution_cell = columns['替票状态'] + '2'
         if not any(item.get('type') == 'list'
+                   and (item.get('sqref') or '').split(':', 1)[0] == substitution_cell
                    and (item.findtext(f'{MAIN_NS}formula1') or '').strip('"').split(',') == list(STATES)
                    for item in validations):
             raise ValueError('替票状态下拉框缺失或选项不正确')
@@ -516,14 +532,16 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
             raise ValueError(f'单元格 {address} 有重复证据链接')
         links[address] = relationship['Target'].replace('\\', '/')
 
-    data_rows = {row['A']: (index, row) for index, row in rows.items() if row.get('A')}
-    if data_rows.keys() != expected.keys() or len(data_rows) != sum(bool(row.get('A')) for row in rows.values()):
+    record_col = columns['来源文件编号' if kind == 'unclassified' else '记录编号']
+    data_rows = {row[record_col]: (index, row) for index, row in rows.items() if row.get(record_col)}
+    if (data_rows.keys() != expected.keys()
+            or len(data_rows) != sum(bool(row.get(record_col)) for row in rows.values())):
         raise ValueError(f'{kind} 的工作表记录与来源清单不符')
     expected_links = {}
+    link_col = columns['源文件']
     for record_id, (entry, order) in expected.items():
         index, row = data_rows[record_id]
         conflict = entry.get('group') in group_conflicts
-        link_col = {'screenshot': 'L', 'invoice': 'I', 'unclassified': 'G'}[kind]
         address = link_col + index
         if entry.get('evidence'):
             expected_links[address] = evidence_link_target(entry['evidence'])
@@ -536,14 +554,19 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
                     or row.get('D') != (str(entry['size']) if entry.get('size') is not None else None)):
                 raise ValueError(f'{record_id} 的待分类记录不完整')
             continue
-        note_col = ({'screenshot': 'J', 'invoice': 'H'}[kind] if conflict else link_col)
+        note_col = columns['重复处理结果'] if conflict else link_col
         text = notes.get(note_col + index, '')
         if (entry['issues'] and not text) or (entry.get('parse_failed') and '解析失败:' not in text):
             raise ValueError(f'{record_id} 缺少异常 Notes')
         if kind == 'screenshot':
             included = '待核实' if conflict else '是' if order and entry.get('representative', True) else '否'
-            if row.get('K') != included or row.get('D') != ('正常' if order else '待人工拆分'):
+            if (row.get(columns['统计计入']) != included
+                    or row.get(columns['订单拆分状态']) != ('正常' if order else '待人工拆分')):
                 raise ValueError(f'{record_id} 的订单状态或统计代表关系不符')
+            if SCREEN_ORDER_NAMES[0] in columns:
+                names = tuple(row.get(columns[name]) for name in SCREEN_ORDER_NAMES)
+                if names != screenshot_order_names(order):
+                    raise ValueError(f'{record_id} 的店铺或商品名称与解析结果不符')
         elif entry.get('parse_failed'):
             if row.get('E') != '待人工核实' or any(row.get(col) is not None for col in ('B', 'C', 'D')):
                 raise ValueError(f'{record_id} 缺少发票解析失败占位记录')
@@ -553,12 +576,13 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
 
 def verify_workbook(workbook, evidence_root, result):
     from workbook import (
-        FILE_METRICS, INVOICE, SCREEN, SHEET_NAMES, UNCLASSIFIED, file_counts, invoice_id, screenshot_id,
+        FILE_METRICS, INVOICE, SHEET_NAMES, UNCLASSIFIED, file_counts, invoice_id, screenshot_headers, screenshot_id,
     )
 
-    current = result.get('layout_version') == 2
+    layout_version = result.get('layout_version', 1)
+    current = layout_version >= 2
     layout = SHEET_NAMES if current else SHEET_NAMES[:3]
-    details = [('screenshot', SCREEN), ('invoice', INVOICE)]
+    details = [('screenshot', screenshot_headers(layout_version)), ('invoice', INVOICE)]
     if current:
         details.append(('unclassified', UNCLASSIFIED))
     expected = {kind: {} for kind, _ in details}
@@ -617,7 +641,7 @@ def verify_workbook(workbook, evidence_root, result):
 
 
 def preview(args):
-    from workbook import write_workbook
+    from workbook import LAYOUT_VERSION, write_workbook
 
     target = args.run / 'result.json'
     if target.exists():
@@ -637,7 +661,7 @@ def preview(args):
     with TemporaryDirectory(prefix='.发票预览-', dir=output.parent) as temp:
         staging = Path(temp) / OUTPUT
         archive(result, staging)
-        result.update(groups=duplicate_groups(files), phase='preview', layout_version=2)
+        result.update(groups=duplicate_groups(files), phase='preview', layout_version=LAYOUT_VERSION)
         write_workbook(staging / WORKBOOK, result)
         verify_workbook(staging / WORKBOOK, staging, result)
         result['workbook_sha256'] = digest(staging / WORKBOOK)
@@ -746,7 +770,7 @@ def verify_sources(manifest, result):
         kind = record.get('kind')
         allowed = set(EVIDENCE) if original.get('ext') in IMAGES else {'invoice', 'unclassified'}
         if original['candidate']:
-            if viewable := result.get('layout_version') == 2 or kind != 'unclassified':
+            if result.get('layout_version', 1) >= 2 or kind != 'unclassified':
                 if kind not in allowed:
                     raise ValueError(f'{name} 缺少与文件格式相符的处理结果')
             if kind == 'unclassified' and not record['issues']:

@@ -153,12 +153,101 @@ class InvoiceWorkflowTest(unittest.TestCase):
             values[cell.get('r')] = strings[int(value)] if cell.get('t') == 's' else value
         return values
 
+    def test_screenshot_rows_follow_orders_and_share_evidence(self):
+        name = 'same-shop.png'
+        # Synthetic Agent input: two cards from one shop, with two products in the first card.
+        content = (b'shop A: card 1 completed, products A and B, order summary 38.50 / 2 items; '
+                   b'shop A: card 2 with product C and no amount')
+        run, source, _ = self.prepare_mixed({name: content}, {name: 'screenshot'}, {
+            name: {'platform': '演示平台', 'orders': [
+                {'amount': '38.50', 'boundary': '20-150',
+                 'merchant': ' 示例店铺 ', 'products': ['文件夹', None, '笔记本']},
+                {'amount': None, 'boundary': '155-245', 'reason': '订单卡片未显示金额',
+                 'merchant': None, 'products': {'unknown': True}},
+            ]},
+        })
+        preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        final = finish(Namespace(run=run, decision='keep'))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        self.assertEqual(final['screenshot_rows'], 2)
+        self.assertEqual(final['counted_orders'], 2)
+        self.assertEqual(final['amounts_to_review'], 1)
+        rows = self.sheet_values(final['workbook'], 2)
+        self.assertNotEqual(rows['C2'], rows['C3'])
+        self.assertEqual(rows['D2'], rows['D3'])
+        self.assertEqual((rows['F2'], rows['F3']), ('正常', '正常'))
+        self.assertEqual((rows['G2'], rows['H2']), ('38.5', '识别正常'))
+        self.assertEqual((rows.get('G3'), rows['H3']), (None, '待人工核实'))
+        self.assertEqual(rows['N2'], rows['N3'])
+        self.assertEqual((rows['A1'], rows['B1']), ('店铺名称', '商品名称'))
+        self.assertEqual((rows['A2'], rows['B2']), ('示例店铺', '文件夹\n笔记本'))
+        self.assertEqual((rows.get('A3'), rows.get('B3')), (None, None))
+        with ZipFile(final['workbook']) as workbook:
+            sheet = workbook.read('xl/worksheets/sheet2.xml')
+            self.assertIn(b'$E2&lt;&gt;$O2', sheet)
+            self.assertIn(b'ISNUMBER($G2)', sheet)
+            self.assertIn(b'ISNUMBER($P2)', sheet)
+            self.assertIn(b'<hyperlink ref="N2"', sheet)
+        root = Path(final['workbook']).parent
+        evidence = root / final['files'][0]['evidence']
+        self.assertEqual(list(evidence.parent.iterdir()), [evidence])
+        self.assertEqual(evidence.read_bytes(), content)
+        self.assertEqual((source / name).read_bytes(), content)
+
+    def test_uncertain_platform_and_boundaries_keep_source_rows(self):
+        files = {'partial.png': b'unbranded page with one card and incomplete region',
+                 'unreadable.png': b'branded page with unreadable order separators'}
+        run, _, _ = self.prepare_mixed(files, dict.fromkeys(files, 'screenshot'), {
+            'partial.png': {'platform': None, 'orders': [{'amount': '8.00', 'boundary': '20-90'}, None]},
+            'unreadable.png': {'platform': '演示平台', 'orders': None},
+        })
+        preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        final = finish(Namespace(run=run, decision='keep'))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        self.assertEqual(final['screenshot_rows'], 3)
+        self.assertEqual(final['counted_orders'], 1)
+        self.assertEqual(final['parse_failed_screenshots'], 0)
+        rows = self.sheet_values(final['workbook'], 2)
+        self.assertEqual((rows['E2'], rows['F2'], rows['G2']), ('待识别平台', '正常', '8'))
+        self.assertEqual(rows['D2'], rows['D3'])
+        self.assertEqual(rows['N2'], rows['N3'])
+        self.assertEqual(rows['E4'], '演示平台')
+        for row in (3, 4):
+            self.assertEqual(rows[f'F{row}'], '待人工拆分')
+            self.assertIsNone(rows.get(f'G{row}'))
+            self.assertEqual(rows[f'H{row}'], '不适用')
+            self.assertEqual(rows[f'M{row}'], '否')
+            self.assertEqual((rows.get(f'A{row}'), rows.get(f'B{row}')), (None, None))
+        root = Path(final['workbook']).parent
+        for item in final['files']:
+            self.assertEqual((root / item['evidence']).read_bytes(), files[item['source']])
+
+    def test_partial_screenshot_duplicate_keeps_platform_and_blocks_deduplication(self):
+        files = dict.fromkeys(('first.png', 'second.png'), b'identical partial screenshots')
+        record = {'platform': '演示平台', 'orders': [{'amount': '5.00', 'boundary': '20-90'}, None]}
+        run, source, _ = self.prepare_mixed(files, dict.fromkeys(files, 'screenshot'),
+                                            dict.fromkeys(files, record))
+        preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        final = finish(Namespace(run=run, decision='deduplicate'))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        self.assertEqual(final['parse_failed_screenshots'], 0)
+        self.assertEqual(final['screenshot_rows'], 4)
+        self.assertEqual(final['counted_orders'], 0)
+        group, = final['duplicate_groups']
+        self.assertIn('组内截图无法确认订单拆分，待人工核实', group['conflict_reasons'])
+        self.assertIsNone(group['representative'])
+        self.assertEqual(group['removed_evidence'], 0)
+        rows = self.sheet_values(final['workbook'], 2)
+        self.assertTrue(all(rows[f'E{row}'] == '演示平台' for row in range(2, 6)))
+        self.assertEqual({name: (source / name).read_bytes() for name in files}, files)
+
     def test_parse_failures_are_isolated_and_partial_orders_survive(self):
         records = {
             'bad.png': {'platform': '演示平台', 'orders': {}},
             'partial.png': {'platform': '演示平台', 'orders': [
                 {'amount': '2.00'}, [], {'amount': '3.00'},
-                {'amount': '不明', 'boundary': '40-50'}]},
+                {'amount': '不明', 'boundary': '40-50',
+                 'merchant': '演示店铺', 'products': ['白纸']}]},
             'bad.pdf': {'number': '00002', 'items': ['演示项目'], 'amount': '不明'},
             'good.pdf': {'number': '00003', 'items': ['演示项目'], 'amount': '9.00'},
             'fields.pdf': {'number': '00004', 'amount': '7.00'},
@@ -181,6 +270,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertEqual(list(rows.values()).count('待人工拆分'), 2)
         self.assertIn('2', rows.values())
         self.assertIn('3', rows.values())
+        self.assertEqual((rows['A6'], rows['B6']), ('演示店铺', '白纸'))
         self.assertEqual(self.sheet_values(final['workbook'], 3)['B4'], '00003')
         reasons = {item['source']: ' '.join(item['issues']) for item in final['files']}
         self.assertIn('订单结构无法解析', reasons['bad.png'])
@@ -296,7 +386,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
         original = workbook.read_bytes()
         for part, before, after, message in [
             ('xl/worksheets/_rels/sheet4.xml.rels', b'unknown.pdf', b'wrong.pdf', '链接'),
-            ('xl/comments1.xml', b'ref="L2"', b'ref="L3"', 'Notes'),
+            ('xl/comments1.xml', b'ref="N2"', b'ref="N3"', 'Notes'),
             ('xl/workbook.xml', '待分类文件'.encode(), '其他'.encode(), '工作表'),
         ]:
             with self.subTest(part=part):
@@ -331,6 +421,49 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertEqual(verify(Namespace(run=run)), final)
         with ZipFile(workbook) as archive:
             self.assertNotIn('xl/worksheets/sheet4.xml', archive.namelist())
+
+    def test_previous_four_sheet_preview_can_still_be_finalized(self):
+        run, _, _ = self.prepare_mixed(
+            {'one.png': b'old screenshot'}, {'one.png': 'screenshot'},
+            {'one.png': {'platform': '演示平台', 'orders': [{'amount': '5.00'}]}},
+        )
+        initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        workbook = Path(initial['workbook'])
+        state = read_json(run / 'result.json')
+        state['layout_version'] = 2
+        order = state['files'][0]['orders'][0]
+        order.pop('merchant')
+        order.pop('products')
+        write_workbook(workbook, state)
+        state['workbook_sha256'] = digest(workbook)
+        save_json(run / 'result.json', state)
+        self.assertEqual(verify(Namespace(run=run)), initial)
+        final = finish(Namespace(run=run, decision='keep'))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        self.assertEqual(self.sheet_values(workbook, 2)['M1'], '初始平台')
+        with ZipFile(workbook) as archive:
+            self.assertIn('xl/worksheets/sheet4.xml', archive.namelist())
+
+    def test_service_title_and_appended_name_layout(self):
+        run, _, _ = self.prepare_mixed(
+            {'service.png': b'order card with service heading only'}, {'service.png': 'screenshot'},
+            {'service.png': {'platform': '演示平台', 'orders': [
+                {'amount': None, 'merchant': '示例跑腿服务', 'products': None}]}},
+        )
+        initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        workbook = Path(initial['workbook'])
+        current_rows = self.sheet_values(workbook, 2)
+        self.assertEqual((current_rows['A2'], current_rows.get('B2')), ('示例跑腿服务', None))
+        self.assertEqual(current_rows['H2'], '待人工核实')
+        state = read_json(run / 'result.json')
+        state['layout_version'] = 3
+        write_workbook(workbook, state)
+        state['workbook_sha256'] = digest(workbook)
+        save_json(run / 'result.json', state)
+        final = finish(Namespace(run=run, decision='keep'))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        previous_rows = self.sheet_values(workbook, 2)
+        self.assertEqual((previous_rows['M2'], previous_rows.get('N2')), ('示例跑腿服务', None))
 
 
 if __name__ == '__main__':
