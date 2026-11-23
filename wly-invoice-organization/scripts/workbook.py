@@ -14,6 +14,7 @@ INVOICE = ('记录编号', '发票号码', '项目名称', '价税合计（小�
 STATES = ('需要替票', '待确认', '无需替票')
 MONEY = '#,##0.00'
 BLUE = '#253D59'
+GRID = '#D5DEE8'
 ORANGE = '#FCE8D5'
 YELLOW = '#FFF2CC'
 RED = '#FCE4E4'
@@ -25,22 +26,37 @@ def formats(book):
         return book.add_format({'font_name': '微软雅黑', 'font_size': 10,
                                 'font_color': BLUE, 'valign': 'vcenter', **options})
 
+    def detail(**options):
+        return make(border=1, border_color=GRID, **options)
+
+    def ruled(**options):
+        return make(bottom=1, bottom_color=GRID, **options)
+
+    column_formats = {
+        'text': {'num_format': '@'},
+        'money': {'num_format': MONEY, 'align': 'right'},
+        'items': {'num_format': '@', 'text_wrap': True, 'valign': 'top'},
+    }
     return {
-        'text': make(num_format='@'),
-        'money': make(num_format=MONEY, align='right'),
-        'items': make(num_format='@', text_wrap=True, valign='top'),
-        'url': make(font_color='#0563C1', underline=1),
+        **{kind: make(**options) for kind, options in column_formats.items()},
+        **{f'detail_{kind}': detail(**options) for kind, options in column_formats.items()},
+        'url': detail(font_color='#0563C1', underline=1),
+        'detail_issue': detail(font_color='#9A3426', bg_color=RED),
+        # Conditional formats supply colors while the base cell format supplies the borders.
         'issue': make(font_color='#9A3426', bg_color=RED),
         'edit': make(bg_color=YELLOW),
         'duplicate': make(bg_color=ORANGE),
         'review': make(bg_color='#FFF1CC'),
         'green': make(bg_color='#DDF2E5'),
         'empty': make(bg_color='#F2F4F6'),
-        'header': make(bg_color=BLUE, font_color='#FFFFFF', bold=True),
+        'header': ruled(bg_color=BLUE, font_color='#FFFFFF', bold=True,
+                        right=1, right_color='#627D98'),
         'section': make(bg_color='#EAF0F6', bold=True),
         'title': make(bg_color=BLUE, font_color='#FFFFFF', bold=True, font_size=18),
-        'metric': make(bg_color='#EAF0F6', font_size=16, bold=True, align='right', num_format=MONEY),
-        'count': make(align='right', num_format='#,##0'),
+        'metric_label': ruled(num_format='@'),
+        'metric': ruled(bg_color='#EAF0F6', font_size=16, bold=True, align='right',
+                        num_format=MONEY, left=1, left_color=GRID),
+        'count': ruled(align='right', num_format='#,##0'),
         'subtitle': make(font_color='#546D86'),
         'hint': make(text_wrap=True, bg_color=YELLOW),
     }
@@ -72,9 +88,9 @@ def detail_sheet(ws, headers, widths, records, table, freeze, fs, formulas, styl
     ws.set_row(0, 28)
     ws.set_column(len(widths), len(headers) - 1, None, None, {'hidden': True})
     for index, width in enumerate(widths):
-        ws.set_column(index, index, width, styles.get(index, fs['text']))
+        ws.set_column(index, index, width, fs[styles.get(index, 'text')])
     columns = [{'header': label, 'header_format': fs['header'],
-                'format': styles.get(index, fs['text']),
+                'format': fs[f"detail_{styles.get(index, 'text')}"],
                 **({'formula': formulas[index]} if index in formulas else {})}
                for index, label in enumerate(headers)]
     ws.add_table(0, 0, max(1, len(records)), len(headers) - 1,
@@ -83,13 +99,14 @@ def detail_sheet(ws, headers, widths, records, table, freeze, fs, formulas, styl
 
 def write_row(ws, row, data, formulas, caches, styles, fs):
     for index, value in enumerate(data):
-        cell_format = styles.get(index, fs['text'])
+        cell_format = fs[f"detail_{styles.get(index, 'text')}"]
         if index in formulas:
             # Table metadata expands this shorthand automatically. The cell formula
             # written here with a cached value needs the same OOXML reference syntax.
             formula = formulas[index].replace('[@[', '[[#This Row],[')
             ws.write_formula(row, index, formula, cell_format, caches[index])
-        elif value is not None:
+        else:
+            # The format also writes a blank cell when no value is available.
             ws.write(row, index, value, cell_format)
 
 
@@ -104,7 +121,7 @@ def link(ws, row, col, entry, fs):
         url = 'external:' + evidence_link_target(evidence)
         ws.write_url(row, col, url, fs['url'], relative.name)
     else:
-        ws.write_string(row, col, '证据不可用', fs['issue'])
+        ws.write_string(row, col, '证据不可用', fs['detail_issue'])
 
 
 def note(ws, row, col, messages):
@@ -127,7 +144,7 @@ def screenshot_sheet(ws, files, groups, fs):
             '1/COUNTIFS(ScreenshotRows[来源文件编号],[@[来源文件编号]],'
             'ScreenshotRows[平台名称],"待识别平台"))',
     }
-    cell_styles = {4: fs['money']}
+    cell_styles = {4: 'money'}
     detail_sheet(ws, SCREEN, (17, 16, 14, 18, 17, 18, 15, 12, 17, 22, 12, 32),
                  rows, 'ScreenshotRows', 3, fs, formulas, cell_styles)
     width = max(1, min(len(rows) + 1000, 1048575))
@@ -200,7 +217,7 @@ def invoice_sheet(ws, files, groups, fs):
         12: f'=IF({key}="",0,--(MATCH({criterion},{keys},0)=ROW()-ROW(InvoiceRows[[#Headers],[发票号码键]])))',
         14: '=IF(OR([@[记录编号]]="",[@[发票号码]]=""),"","N"&[@[发票号码]])',
     }
-    cell_styles = {2: fs['items'], 3: fs['money']}
+    cell_styles = {2: 'items', 3: 'money'}
     detail_sheet(ws, INVOICE, (17, 26, 45, 22, 17, 12, 17, 22, 48),
                  files, 'InvoiceRows', 2, fs, formulas, cell_styles)
     width = max(1, min(len(files) + 1000, 1048575))
@@ -279,7 +296,7 @@ def summary_sheet(ws, result, screenshots, orders, invoices, fs):
         ws.merge_range(row - 1, 1, row - 1, 2, label, fs['section'])
 
     def metric(row, label, formula, value, fmt='count'):
-        ws.write_string(row - 1, 1, label, fs['text'])
+        ws.write_string(row - 1, 1, label, fs['metric_label'])
         ws.write_formula(row - 1, 2, formula, fs[fmt], value)
 
     for row, group in enumerate(groups):
