@@ -10,14 +10,11 @@
 
 ## 1. 核心架构决策
 
-### 1.1 仓库根目录就是 Skill 根目录
+### 1.1 独立的 Skill 目录
 
-整个 wly-invoice 仓库作为一个可安装的 Agent Skill，不在仓库内再嵌套 invoice-organizer/ 子目录。
+仓库中的 `wly-invoice-organization/` 是可单独安装的 Agent Skill 目录，入口为其中的 `SKILL.md`。运行规则、脚本和依赖声明随 Skill 一起分发。
 
-- Skill 入口文件位于仓库根目录：SKILL.md。
-- 仓库中的规则、脚本、参考资料和测试资源共同组成 Skill。
-- 后续按目标 Agent 的 Skill 安装规范，将仓库根目录安装、复制或链接到对应的 Skills 目录。
-- 不同 Agent 的具体安装方式留待实现阶段处理。
+设计文档、测试代码、样本、运行状态和生成结果放在 Skill 目录外。安装时按目标 Agent 的规范复制或链接 `wly-invoice-organization/`。
 
 ### 1.2 AI 解析与确定性执行分离
 
@@ -67,7 +64,7 @@ AI 解析结果先转换为统一、结构化的中间数据，再交给归档�
 - 业务规则放在 references/。
 - 平台特有规则按平台拆分维护。
 - 确定性执行逻辑放在 scripts/ 或本地 Agent 选定的适当位置。
-- Skill 的总调度和使用约束放在根目录 SKILL.md。
+- Skill 的总调度和使用约束放在 Skill 目录中的 `SKILL.md`。
 - 新增或修正某个平台的识别经验时，优先更新对应平台规则，不应无必要地修改整个 Skill。
 
 ## 2. 建议仓库结构
@@ -75,23 +72,22 @@ AI 解析结果先转换为统一、结构化的中间数据，再交给归档�
 ~~~text
 wly-invoice/
 │
-├── SKILL.md
+├── wly-invoice-organization/
+│   ├── SKILL.md
+│   ├── requirements.txt
+│   ├── references/
+│   │   ├── workflow.md
+│   │   ├── screenshot-rules.md
+│   │   ├── invoice-rules.md
+│   │   ├── exception-rules.md
+│   │   └── platforms/
+│   ├── scripts/
+│   └── schemas/（如实现需要）
 │
 ├── docs/
 │   ├── requirements.md
 │   ├── excel-design.md
 │   └── architecture.md
-│
-├── references/
-│   ├── workflow.md
-│   ├── screenshot-rules.md
-│   ├── invoice-rules.md
-│   ├── exception-rules.md
-│   └── platforms/
-│       ├── README.md
-│       ├── meituan.md
-│       ├── taobao.md
-│       └── ...
 │
 ├── assets/
 │   └── platform-samples/
@@ -99,11 +95,7 @@ wly-invoice/
 │       ├── taobao/
 │       └── ...
 │
-├── scripts/
-│   └── ...（由本地 Agent 根据实现需要组织）
-│
-├── schemas/
-│   └── parsed-record.schema.json（如实现需要）
+├── example_data/（本地实验数据，不提交）
 │
 ├── tests/
 │   ├── fixtures/
@@ -129,7 +121,7 @@ wly-invoice/
 
 ## 3. 模块职责
 
-### 3.1 根目录 SKILL.md
+### 3.1 Skill 目录中的 SKILL.md
 
 作为 Skill 唯一入口，负责：
 
@@ -322,7 +314,7 @@ tests/fixtures/private/
 
 ## 9. 架构验收原则
 
-1. 仓库根目录可以作为完整 Skill 根目录使用，不需要嵌套子目录。
+1. `wly-invoice-organization/` 可以独立安装和运行，设计文档、测试、样本和运行产物均位于该目录之外。
 2. SKILL.md 是唯一入口和工作流调度文件。
 3. AI 解析与确定性执行职责清晰分离。
 4. 解析数据通过结构化中间契约传递给归档和 Excel 模块。

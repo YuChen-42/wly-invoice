@@ -1,0 +1,9 @@
+.state/
+output/
+example_data/
+.venv/
+__pycache__/
+assets/platform-samples/
+tests/fixtures/private/
+*.tmp
+*.log
