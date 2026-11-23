@@ -156,11 +156,12 @@ class InvoiceWorkflowTest(unittest.TestCase):
     def test_screenshot_rows_follow_orders_and_share_evidence(self):
         name = 'same-shop.png'
         # Synthetic Agent input: two cards from one shop, with two products in the first card.
-        content = b'shop A: card 1 with product A and B; shop A: card 2 with product C'
+        content = (b'shop A: card 1 completed, products A and B, order summary 38.50 / 2 items; '
+                   b'shop A: card 2 with product C and no amount')
         run, source, _ = self.prepare_mixed({name: content}, {name: 'screenshot'}, {
             name: {'platform': '演示平台', 'orders': [
                 {'amount': '38.50', 'boundary': '20-150'},
-                {'amount': None, 'boundary': '155-245', 'reason': '卡片未显示可确认的实付金额'},
+                {'amount': None, 'boundary': '155-245', 'reason': '订单卡片未显示金额'},
             ]},
         })
         preview(Namespace(run=run, parsed=run / 'parsed.json'))
