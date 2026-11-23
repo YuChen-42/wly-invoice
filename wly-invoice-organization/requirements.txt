@@ -1,2 +1,4 @@
+# Required for the workbook workflow.
 XlsxWriter>=3.2,<4
+# Optional when the agent selects pypdf for PDF text extraction.
 pypdf>=6,<7

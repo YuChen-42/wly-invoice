@@ -1,29 +1,67 @@
 # 运行流程
 
-## 命令
+## 定位目录
 
-使用 Python 3.11+。在工作目录创建虚拟环境，再用该环境的 Python 执行安装及运行命令。Windows 的虚拟环境解释器位于 `.venv\Scripts\python.exe`，macOS 和 Linux 位于 `.venv/bin/python`。以下命令以仓库根目录为工作目录。Skill 安装到别处时，把 `wly-invoice-organization/` 换成实际安装路径。
+从 Agent 本次加载的 `SKILL.md` 来源路径取得绝对路径，其父目录就是 Skill 根目录。如果 Agent 只提供正文，使用它的 Skill 安装信息定位本次实际加载的文件，核对 `name: wly-invoice-organization` 以及同目录的 `scripts/invoice.py` 和 `requirements.txt`。脚本和依赖文件都从该根目录解析，适用于全局安装、项目级安装和独立安装。
+
+| 目录 | 用途和约束 |
+| --- | --- |
+| Skill 目录 | 只读使用 `SKILL.md`、`references/`、`scripts/` 和 `requirements.txt`。 |
+| 工作目录 | 由 Agent 指定绝对路径的可写目录，用于保存运行状态、JSON、临时文件、Excel 和证据。终端可在其他目录执行命令。工作目录与输入目录互不包含，并位于 Skill 目录之外。 |
+| 输入目录 | 用户提供的发票和截图。只读打开原始文件，保留其内容和位置。 |
+
+先解析绝对路径和符号链接等路径重定向，再检查工作目录与输入目录互不重叠。运行状态、临时文件、虚拟环境和输出都放在输入目录和 Skill 目录之外。为每次运行选择新的标识，例如用工作目录下的 `.state/<本次标识>` 作为运行目录，用 `output/<本次标识>` 作为输出父目录。`scan` 创建运行目录，`preview` 在输出父目录下创建 `发票整理结果/`。如果运行目录或该结果目录已存在，另选标识，保留已有结果。
+
+## 选择 Python 环境
+
+1. 检查当前可用的 Python，选用 Python 3.11 或更新版本。验证 `xlsxwriter` 可导入，版本符合 Skill 目录中 `requirements.txt` 的约束。满足时直接复用该解释器。
+2. 当前环境的 Python 版本或必需依赖不符合要求时，优先检查已有的 Skill 专用虚拟环境。版本和依赖满足时直接复用。已有专用环境的 Python 版本符合要求时，仅补齐缺失或版本不符的依赖。
+3. 找不到可用的专用环境时，用可用的 Python 3.11+ 在工作目录或 Agent 管理的可复用环境位置创建一个专用虚拟环境。选用稳定路径，后续运行继续复用。依赖安装限于选定的虚拟环境，并由该环境自己的 Python 执行。
+
+`XlsxWriter` 是生成和校验工作簿的必需依赖。`pypdf` 只在 Agent 选用它提取 PDF 文本时需要，也可以使用 Agent 自身的读取能力或本机已有的工具。安装前按 Skill 根目录下 `requirements.txt` 的对应条目核对版本约束。
+
+下面是检查解释器和必需依赖的示例。将占位符替换为实际绝对路径。Windows PowerShell 调用带引号的解释器路径时，在命令开头加 `&`，例如 `& "$pythonExe" -B --version`。
 
 ```text
-python -m venv .venv
-python -m pip install -r "wly-invoice-organization/requirements.txt"
-python "wly-invoice-organization/scripts/invoice.py" scan "<输入目录>" --run ".state/<本次标识>"
-python "wly-invoice-organization/scripts/invoice.py" prepare --run ".state/<本次标识>" --classification ".state/<本次标识>/classification.json"
-python "wly-invoice-organization/scripts/invoice.py" preview --run ".state/<本次标识>" --parsed ".state/<本次标识>/parsed.json"
-python "wly-invoice-organization/scripts/invoice.py" finish --run ".state/<本次标识>" --decision keep
-python "wly-invoice-organization/scripts/invoice.py" verify --run ".state/<本次标识>"
+"<Python 绝对路径>" -B -c "import sys; print(sys.executable); print(sys.version.split()[0])"
+"<Python 绝对路径>" -B -c "import xlsxwriter; print(xlsxwriter.__version__)"
 ```
 
-- 使用新的本次标识。结果默认生成在工作目录的 `output/<本次标识>/发票整理结果`，也可在 `scan` 时用 `--output-parent` 指定父目录。状态和输出路径须在输入目录之外。已有的结果目录应保留，另选输出父目录。
-- `scan` 返回候选文件的 `id`、相对路径与是否可分类。清单与后续阶段的结构化结果保存在运行目录。按相对路径在输入目录打开文件，使用环境提供的图像查看、PDF 文本提取、页面渲染或 OCR 工具。先分类，再按 `prepare` 结果逐个解析。分类和提取都以当前文件可读的内容为准。
-- `preview` 和 `finish` 返回包含逐文件结果的报告。预览阶段默认保留所有可复制的证据；用户确认后，只有 `--decision deduplicate` 才会清理合格的多余副本。等流程结束再编辑预览工作簿。
+需要创建专用环境时，可以使用以下命令。`venv` 创建的解释器位于 Windows 的 `Scripts\python.exe` 或 macOS 和 Linux 的 `bin/python`。如果 Python 发行版未附带 `venv` 或 `pip`，Agent 可用本机已有的环境管理工具，并使用该环境实际的解释器路径。
+
+```text
+"<基础 Python 绝对路径>" -B -m venv "<专用环境绝对路径>"
+"<专用环境 Python 绝对路径>" -B -m pip install "XlsxWriter>=3.2,<4"
+```
+
+## 选择解析工具
+
+- 处理图片时，优先使用 Agent 自身的视觉能力。无法直接读取时，选用环境已有的图像工具。仍然无法读取时，标记待人工处理。
+- 处理 PDF 时，优先使用 Agent 或环境已有的工具提取文本层。缺少文本层或内容顺序不可靠时，先尝试 Agent 自身的 PDF 页面视觉读取能力，再尝试环境已有的 PDF 渲染工具。仍然无法读取时，标记待人工处理。
+
+将转换和渲染的临时文件保存到工作目录。分类不明的文件填 `unclassified` 并说明原因。类型已确认的文件继续保留记录，把无法可靠读取的字段填为 `null` 并写明原因；截图订单边界无法确认时，`orders` 填为 `null`。
+
+若本地环境已有符合要求的 `pypdf`，可用以下命令提取文本。
+
+```text
+"<有 pypdf 的 Python 绝对路径>" -B -X utf8 -c "import sys; from pypdf import PdfReader; print('\n'.join(page.extract_text(extraction_mode='layout') for page in PdfReader(sys.argv[1]).pages))" "<PDF 绝对路径>"
+```
+
+## 执行命令
+
+使用选定的解释器和绝对路径。即使终端当前目录变化，`--run` 和 `--output-parent` 仍指向同一批工作文件。`-B` 禁止导入时生成 Python 字节码缓存，可保持 Skill 安装目录干净。PowerShell 仍使用上述 `&` 调用形式。
+
+```text
+"<Python>" -B "<脚本>" scan "<输入目录>" --run "<运行目录>" --output-parent "<输出父目录>"
+"<Python>" -B "<脚本>" prepare --run "<运行目录>" --classification "<运行目录>/classification.json"
+"<Python>" -B "<脚本>" preview --run "<运行目录>" --parsed "<运行目录>/parsed.json"
+"<Python>" -B "<脚本>" finish --run "<运行目录>" --decision keep
+"<Python>" -B "<脚本>" verify --run "<运行目录>"
+```
+
+- `scan` 返回候选文件的 `id`、相对路径与是否可分类。按相对路径从输入目录打开文件。先分类并写入 `classification.json`，然后执行 `prepare`，再逐个解析并写入 `parsed.json`。
+- `preview` 和 `finish` 返回逐文件报告。预览阶段保留所有可复制的证据。只有用户明确确认本次去重后，才改用 `finish --decision deduplicate` 同步处理合格组的记录和证据副本。冲突组始终保留。等流程结束再编辑预览工作簿。
 - 业务产物是 `发票汇总.xlsx` 和 `证据文件/`。结果文件夹整体移动时保留相对结构，使 Excel 链接仍可打开。
-
-标准发票 PDF 的本地文本提取命令如下。文本层缺失或内容顺序含混时，使用本地图像工具检查 PDF 页面，按可见标签确认字段。
-
-```text
-python -X utf8 -c "import sys; from pypdf import PdfReader; print('\n'.join(page.extract_text(extraction_mode='layout') for page in PdfReader(sys.argv[1]).pages))" "<标准发票 PDF>"
-```
 
 ## 结构化输入
 
