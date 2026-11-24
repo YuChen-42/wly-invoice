@@ -901,6 +901,7 @@ def verify_workbook(workbook, evidence_root, result):
     from workbook import (
         FILE_METRICS, INVOICE_SUMMARY_LAYOUT, LAYOUT_VERSION, SHEET_NAMES, SUMMARY_FILE_ROW, SUMMARY_TOTAL_ROW,
         UNCLASSIFIED, detail_records, file_counts, invoice_headers, invoice_id, screenshot_headers, screenshot_id,
+        verify_dashboard,
     )
 
     layout_version = result.get('layout_version', 1)
@@ -959,6 +960,9 @@ def verify_workbook(workbook, evidence_root, result):
                 raise ValueError(f'{name} 含有 Excel 公式错误')
             rows = workbook_rows(doc, strings)
             if index == 0:
+                if manual and rows.get('2', {}).get('A') == '发票整理总览':
+                    verify_dashboard(formulas, rows, result['files'])
+                    continue
                 if manual:
                     required_rows = [*range(10, 17), *range(19, 26), *range(28, 32), *range(34, 49),
                                      *range(SUMMARY_FILE_ROW, SUMMARY_FILE_ROW + len(FILE_METRICS)), SUMMARY_TOTAL_ROW]
