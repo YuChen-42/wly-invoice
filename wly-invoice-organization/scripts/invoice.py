@@ -4,12 +4,14 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import os
-from pathlib import Path
+from math import isfinite
+from pathlib import Path, PurePosixPath
 from posixpath import dirname, join, normpath
 import re
 import shutil
 import sys
 from tempfile import TemporaryDirectory
+from urllib.parse import unquote
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
@@ -342,11 +344,29 @@ def archive(manifest, staging):
             entry['issues'].append(f'证据复制失败: {error}')
 
 
+INVOICE_EDIT_FIELDS = {'number': '发票号码', 'items': '项目名称', 'amount': '价税合计（小写）'}
+
+
+def reviewed_invoice_field(entry, field):
+    edits = entry.get('edits', {}).get('1', {}).get('values', {})
+    name = INVOICE_EDIT_FIELDS[field]
+    if name not in edits:
+        value = entry[field]
+        return Decimal(value) if field == 'amount' and value is not None else value
+    value = edits[name]
+    if field == 'items':
+        return value.split('\n') if value else None
+    if field == 'amount':
+        return Decimal(str(value)) if isinstance(value, (int, float)) else None
+    return value
+
+
 def conflict_reasons(kind, members, *, legacy=False):
     if kind == 'invoice':
         fields = {'items': '项目名称不一致', 'amount': '价税合计金额不一致'}
         return [reason for field, reason in fields.items()
-                if any(member[field] != members[0][field] for member in members[1:])]
+                if any(reviewed_invoice_field(member, field) != reviewed_invoice_field(members[0], field)
+                       for member in members[1:])]
 
     platforms = {member['platform'] for member in members} - {'待识别平台'}
     reasons = ['平台识别不一致'] if len(platforms) > 1 else []
@@ -377,8 +397,14 @@ def duplicate_partitions(files):
     partitions = defaultdict(list)
     for entry in files:
         kind = entry.get('kind')
-        if kind in PARSE_KINDS and (key := entry.get('sha256' if kind == 'screenshot' else 'number')):
-            partitions[(kind, key)].append(entry)
+        if kind == 'screenshot':
+            key = entry.get('sha256')
+        elif kind == 'invoice':
+            key = reviewed_invoice_field(entry, 'number')
+        else:
+            continue
+        if key:
+            partitions[kind, key].append(entry)
     return [members for members in partitions.values() if len(members) > 1]
 
 
@@ -387,52 +413,39 @@ def duplicate_groups(files):
     for members in duplicate_partitions(files):
         kind = members[0]['kind']
         reasons = conflict_reasons(kind, members)
-        representative = None if reasons else next(
-            (member for member in members if member.get('evidence')), members[0])
         group_id = f'DUP-{len(groups) + 1:03}'
-        extras = [member for member in members if member is not representative]
-        can_remove = not reasons and all(member.get('evidence') for member in members)
         for member in members:
-            member.update(group=group_id, representative=member is representative)
-            if reasons:
-                member['issues'].extend(reasons)
+            member['group'] = group_id
+            member['issues'].extend(reasons)
         groups.append({
             'id': group_id, 'kind': kind, 'sources': [member['path'] for member in members],
             'record_count': sum(map(row_count, members)), 'conflict_reasons': reasons,
-            'representative': representative['id'] if representative else None,
-            'removable_records': sum(map(row_count, extras)) if can_remove else 0,
-            'removable_evidence': len(extras) if can_remove else 0,
         })
     return groups
 
 
 def report(result):
-    from workbook import INVOICE_SUMMARY_LAYOUT, file_counts
+    from workbook import file_counts
 
-    files = result['files']
-    kept = [entry for entry in files if not entry.get('removed')]
-    included = [order for entry in kept if entry.get('representative', True)
-                for order in (entry.get('orders') or []) if order is not None]
-    current = result.get('layout_version', 1) >= INVOICE_SUMMARY_LAYOUT
-    invoice_numbers = {entry['number'] for entry in kept if entry.get('number')
-                       and (not current or entry.get('representative', True))}
+    files, groups = result['files'], result['groups']
     return {
         'workbook': str(Path(result['output']) / WORKBOOK),
         'phase': result['phase'],
-        'deduplication': result.get('decision'),
         'source_count': len(files),
         **file_counts(files),
-        'screenshot_rows': sum(row_count(entry) for entry in kept if entry.get('kind') == 'screenshot'),
-        'counted_orders': len(included),
-        'invoice_rows': sum(entry.get('kind') == 'invoice' for entry in kept),
-        'unique_invoice_numbers': len(invoice_numbers),
-        'amounts_to_review': sum(order['amount'] is None for order in included),
-        'substitution_status_unselected': len(included),
-        'duplicate_groups': result['groups'],
+        'screenshot_rows': sum(row_count(entry) for entry in files
+                               if entry.get('kind') == 'screenshot' and not entry.get('removed')),
+        'invoice_rows': sum(entry.get('kind') == 'invoice' and not entry.get('removed') for entry in files),
+        'duplicate_screenshot_groups': sum(group['kind'] == 'screenshot' for group in groups),
+        'duplicate_screenshot_records': sum(group['record_count'] for group in groups if group['kind'] == 'screenshot'),
+        'duplicate_invoice_groups': sum(group['kind'] == 'invoice' for group in groups),
+        'duplicate_invoice_records': sum(group['record_count'] for group in groups if group['kind'] == 'invoice'),
+        'conflict_groups': sum(bool(group['conflict_reasons']) for group in groups),
+        'duplicate_groups': groups,
+        **({'inheritance_warnings': result['inheritance_warnings']} if result.get('inheritance_warnings') else {}),
         'files': [
             {'id': entry['id'], 'source': entry['path'], 'kind': entry.get('kind'),
-             'status': file_status(entry),
-             'issues': entry['issues'],
+             'status': file_status(entry), 'issues': entry['issues'],
              'evidence': None if entry.get('removed') else entry.get('evidence')}
             for entry in files
         ],
@@ -496,16 +509,23 @@ def shared_strings(archive):
 
 def sheet_relationships(archive, sheet):
     rel_path = join(dirname(sheet), '_rels', sheet.rsplit('/', 1)[-1] + '.rels')
+    if rel_path not in archive.namelist():
+        return {}
     return {item.attrib['Id']: item.attrib for item in ElementTree.fromstring(archive.read(rel_path))}
 
 
-def sheet_notes(archive, sheet, relationships):
+def sheet_notes(archive, sheet, relationships, *, with_authors=False):
     notes = {}
     for ref, relationship in relationships.items():
         if relationship['Type'].endswith('/comments'):
             comments = relationship_part(archive, sheet, relationships, ref, 'comments')
-            notes.update((comment.attrib['ref'], ''.join(t.text or '' for t in comment.iter(f'{MAIN_NS}t')))
-                         for comment in comments.iter(f'{MAIN_NS}comment'))
+            authors = [author.text for author in comments.findall(f'{MAIN_NS}authors/{MAIN_NS}author')]
+            for comment in comments.iter(f'{MAIN_NS}comment'):
+                text = ''.join(node.text or '' for node in comment.iter(f'{MAIN_NS}t'))
+                notes[comment.attrib['ref']] = (
+                    {'text': text, 'author': authors[int(comment.attrib['authorId'])]}
+                    if with_authors else text
+                )
     return notes
 
 
@@ -535,60 +555,206 @@ def checkbox_styles(archive):
     return result
 
 
-def previous_invoice_edits(path, files):
-    from workbook import INVOICE_BASELINE, INVOICE_CHECKBOX, INVOICE_SOURCE, invoice_source_key
+def checkbox_controls(archive, sheet, document, relationships):
+    from workbook import VML_EXCEL
+    from xlsxwriter.utility import xl_rowcol_to_cell
 
-    entries = {key: entry for entry in files if entry.get('kind') == 'invoice'
-               if (key := invoice_source_key(entry))}
-    with ZipFile(path) as archive:
-        workbook = ElementTree.fromstring(archive.read('xl/workbook.xml'))
-        sheet = next((sheet for sheet in workbook.findall(f'{MAIN_NS}sheets/{MAIN_NS}sheet')
-                      if sheet.get('name') == '标准发票明细'), None)
-        if sheet is None:
-            raise ValueError('前次工作簿缺少标准发票明细')
-        relationships = sheet_relationships(archive, 'xl/workbook.xml')
-        ref = sheet.attrib[REL_ID]
-        doc = relationship_part(archive, 'xl/workbook.xml', relationships, ref, 'worksheet')
+    drawing = document.find(f'{MAIN_NS}legacyDrawing')
+    if drawing is None:
+        return {}
+    vml = relationship_part(archive, sheet, relationships, drawing.attrib[REL_ID], 'vmlDrawing')
+    controls = {}
+    for client in vml.iter(f'{VML_EXCEL}ClientData'):
+        if client.get('ObjectType') != 'Checkbox':
+            continue
+        col, _, row, _, _, _, _, _ = map(int, client.findtext(f'{VML_EXCEL}Anchor').split(','))
+        address = xl_rowcol_to_cell(row, col)
+        target = client.findtext(f'{VML_EXCEL}FmlaLink')
+        if address in controls or not target or client.find(f'{VML_EXCEL}FmlaMacro') is not None:
+            raise ValueError(f'{address} 的表单复选框及 Boolean 链接不完整')
+        controls[address] = target.replace('$', '')
+    return controls
+
+
+def detail_sheet_parts(archive):
+    from workbook import SHEET_NAMES
+
+    root = 'xl/workbook.xml'
+    workbook = ElementTree.fromstring(archive.read(root))
+    relationships = sheet_relationships(archive, root)
+    sheets = {sheet.attrib['name']: sheet.attrib[REL_ID]
+              for sheet in workbook.findall(f'{MAIN_NS}sheets/{MAIN_NS}sheet')}
+    for kind, name in zip(('screenshot', 'invoice'), SHEET_NAMES[1:3]):
+        if name not in sheets:
+            raise ValueError(f'前次工作簿缺少 {name}')
+        ref = sheets[name]
+        document = relationship_part(archive, root, relationships, ref, 'worksheet')
         target = relationships[ref]['Target']
-        sheet_path = target.lstrip('/') if target.startswith('/') else normpath(join('xl', target))
-        rows = workbook_rows(doc, shared_strings(archive))
-        columns = {name: col for col, name in rows.pop('1', {}).items()}
-        if INVOICE_CHECKBOX not in columns and INVOICE_SOURCE not in columns:
-            return  # A workbook created before the checkbox feature has no values to inherit.
-        if not {INVOICE_CHECKBOX, INVOICE_SOURCE, INVOICE_BASELINE, '记录编号'} <= columns.keys():
-            raise ValueError('前次工作簿缺少用于匹配替票选择的字段')
-        styles = checkbox_styles(archive)
-        cells = {cell.attrib['r']: cell for cell in doc.iter(f'{MAIN_NS}c')}
-        notes = sheet_notes(archive, sheet_path, sheet_relationships(archive, sheet_path))
-        seen = set()
-        for index, row in rows.items():
-            key = row.get(columns[INVOICE_SOURCE])
-            if key not in entries:
+        path = target.lstrip('/') if target.startswith('/') else normpath(join('xl', target))
+        yield kind, path, document
+
+
+def prior_cell(row, cells, col, index, *, boolean=False, money=False):
+    value = row.get(col)
+    cell = cells.get(f'{col}{index}')
+    if boolean:
+        if (cell is None or cell.get('t') != 'b' or cell.find(f'{MAIN_NS}f') is not None
+                or value not in ('0', '1')):
+            raise ValueError(f'前次工作簿 {col}{index} 缺少有效的 Boolean 值')
+        return value == '1'
+    if money and value is not None and cell.get('t', 'n') == 'n':
+        value = float(value)
+        if not isfinite(value):
+            raise ValueError(f'前次工作簿 {col}{index} 的金额不是有限数值')
+    return value
+
+
+def checkbox_storage_cell(row, cols, field):
+    from workbook import CHECKBOX_INDEX, checkbox_value_column
+
+    index = int(row[cols[CHECKBOX_INDEX]])
+    if not 1 <= index < 1048576:
+        raise ValueError('表单复选框序号超出范围')
+    return cols[checkbox_value_column(field)], str(index + 1)
+
+
+def read_detail_edits(rows, index, cols, cells, notes, kind):
+    from workbook import CHECKBOX_INDEX, EDITABLE, INCLUDE, INVOICE_CHECKBOX, REMARK
+
+    row = rows[index]
+
+    values, baselines = {}, {}
+    user_notes = {name: notes[col + index] for name, col in cols.items() if col + index in notes}
+    for field, baseline in EDITABLE[kind].items():
+        if field not in cols or (field == REMARK and INCLUDE not in cols):
+            continue
+        boolean = field in (INCLUDE, INVOICE_CHECKBOX)
+        money = field in ('实际支付金额', '价税合计（小写）')
+        if boolean and CHECKBOX_INDEX in cols:
+            col, storage_row = checkbox_storage_cell(row, cols, field)
+            value = prior_cell(rows.get(storage_row, {}), cells, col, storage_row, boolean=True)
+        else:
+            value = prior_cell(row, cells, cols[field], index, boolean=boolean, money=money)
+        if baseline in cols:
+            original = prior_cell(row, cells, cols[baseline], index, boolean=boolean, money=money)
+        elif field in ('替票状态', REMARK):
+            original = None
+        else:
+            continue  # Older layouts do not have a baseline for every editable text field.
+        # A saved Boolean choice remains authoritative even when it matches its old baseline.
+        if boolean or value != original:
+            values[field] = value
+            baselines[field] = original
+    return {'values': values, 'baselines': baselines, 'notes': user_notes}
+
+
+def previous_workbook_edits(path, files):
+    from workbook import INVOICE_SOURCE, REPEAT, ROW_KEY, detail_records
+
+    warnings = []
+    with ZipFile(path) as archive:
+        strings = shared_strings(archive)
+        for kind, sheet_path, doc in detail_sheet_parts(archive):
+            entries = [entry for entry in files if entry.get('kind') == kind]
+            records = {key: (entry, position) for entry in entries
+                       for position, _, key in detail_records(entry) if key}
+            rows = workbook_rows(doc, strings)
+            cols = {name: col for col, name in rows.pop('1', {}).items() if name}
+            if '记录编号' not in cols:
+                raise ValueError(f'前次工作簿 {kind} 缺少记录编号')
+            key_col = cols.get(ROW_KEY) or (cols.get(INVOICE_SOURCE) if kind == 'invoice' else None)
+            rels = sheet_relationships(archive, sheet_path)
+            notes = sheet_notes(archive, sheet_path, rels, with_authors=True)
+            cells = {cell.attrib['r']: cell for cell in doc.iter(f'{MAIN_NS}c')}
+            matches = {}
+            if not key_col:
+                matches = previous_evidence_rows(path, doc, rows, cols, rels, kind, entries)
+            seen = set()
+            unmatched = 0
+            for index, row in rows.items():
+                if not row.get(cols['记录编号']):
+                    continue
+                match = records.get(row.get(key_col)) if key_col else matches.get(index)
+                if match is None:
+                    edit = read_detail_edits(rows, index, cols, cells, notes, kind)
+                    if (any(value != edit['baselines'][field] for field, value in edit['values'].items())
+                            or any(comment['author'] != '发票整理' for comment in edit['notes'].values())):
+                        unmatched += 1
+                    continue
+                entry, position = match
+                identity = entry['id'], position
+                if identity in seen:
+                    raise ValueError('前次工作簿存在重复的明细行身份')
+                seen.add(identity)
+                edit = read_detail_edits(rows, index, cols, cells, notes, kind)
+                if old_note := edit['notes'].pop('重复处理结果', None):
+                    edit['notes'].setdefault(REPEAT, old_note)
+                entry.setdefault('edits', {})[str(position)] = edit
+            if unmatched:
+                name = '截图订单明细' if kind == 'screenshot' else '标准发票明细'
+                warnings.append(f'上一份工作簿的{name}中有 {unmatched} 条人工修改记录无法匹配本次来源。')
+    return warnings
+
+
+def previous_evidence_rows(path, doc, rows, cols, rels, kind, entries):
+    """Migrate older layouts when their evidence identifies a single source."""
+    fingerprints = defaultdict(list)
+    for entry in entries:
+        if fingerprint := entry.get('original_sha256'):
+            name = PurePosixPath(entry['path']).name if kind == 'invoice' else None
+            fingerprints[fingerprint, name].append(entry)
+    links = {}
+    previous_sources = defaultdict(set)
+    previous_counts = Counter()
+    cache = {}
+    for link in doc.findall(f'{MAIN_NS}hyperlinks/{MAIN_NS}hyperlink'):
+        address = link.attrib['ref']
+        index = address[len(cols['源文件']):]
+        record = rows.get(index, {}).get(cols['记录编号'])
+        if not record or not index.isdigit() or not address.startswith(cols['源文件']):
+            continue
+        relative = unquote(rels.get(link.get(REL_ID), {}).get('Target', '')).replace(chr(92), '/')
+        if relative not in cache:
+            try:
+                evidence = safe_evidence(path.parent, relative)
+                cache[relative] = digest(evidence), evidence.name if kind == 'invoice' else None
+            except (ValueError, OSError):
+                cache[relative] = None
+        if key := cache[relative]:
+            links[index] = key, record
+            previous_sources[key].add(record.rsplit('-', 1)[0] if kind == 'screenshot' else record)
+            previous_counts[key] += 1
+    matches = {}
+    for index, (key, record) in links.items():
+        if len(fingerprints[key]) != 1 or len(previous_sources[key]) != 1:
+            continue
+        entry = fingerprints[key][0]
+        position = 1
+        if kind == 'screenshot':
+            suffix = record.rsplit('-', 1)[-1]
+            if not suffix.isdigit():
                 continue
-            if key in seen or not row.get(columns['记录编号']):
-                raise ValueError('前次工作簿有重复或不完整的发票来源匹配记录')
-            seen.add(key)
-            address = columns[INVOICE_CHECKBOX] + index
-            checkbox = cells.get(address)
-            checked = row.get(columns[INVOICE_CHECKBOX])
-            if (checkbox is None or checkbox.get('t') != 'b' or checkbox.get('s') not in styles
-                    or checkbox.find(f'{MAIN_NS}f') is not None or checked not in ('0', '1')):
-                raise ValueError(f'前次工作簿 {address} 缺少有效的 Boolean 复选框')
-            edit = {'value': checked == '1'}
-            if notes.get(address):
-                edit['note'] = notes[address]
-            entries[key]['replacement_edit'] = edit
+            position = max(1, int(suffix))
+            orders = entry['orders'] or [None]
+            old_split = rows[index].get(cols['订单拆分状态'])
+            if (previous_counts[key] != len(orders) or position > len(orders)
+                    or old_split != ('正常' if orders[position - 1] else '待人工拆分')):
+                continue
+        matches[index] = entry, position
+    return matches
 
 
-def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, expected):
+def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
     from workbook import (
-        INVOICE_BASELINE, INVOICE_CHECKBOX, INVOICE_SOURCE, SCREEN_ORDER_NAMES, STATES, evidence_link_target,
-        invoice_replacement, invoice_source_key, screenshot_order_names,
+        EDITABLE, INCLUDE, INVOICE_BASELINE, INVOICE_CHECKBOX, INVOICE_SOURCE, INVOICE_VISIBLE, REPEAT,
+        ROW_KEY, SCREEN_ORDER_NAMES, SCREEN_VISIBLE, STATES, checkbox_fields, checkbox_value_column,
+        detail_data, detail_formulas, screenshot_order_names, source_key,
     )
-    from xlsxwriter.utility import xl_col_to_name
+    from xlsxwriter.utility import xl_cell_to_rowcol, xl_col_to_name
 
     header = rows.pop('1', {})
     columns = {name: xl_col_to_name(index) for index, name in enumerate(headers)}
+    manual = INCLUDE in columns
     if [header.get(column) for column in columns.values()] != list(headers):
         raise ValueError(f'{kind} 的工作表字段不符合 Excel 设计')
     table_ref = doc.find(f'{MAIN_NS}tableParts/{MAIN_NS}tablePart')
@@ -601,6 +767,22 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
     pane = doc.find(f'{MAIN_NS}sheetViews/{MAIN_NS}sheetView/{MAIN_NS}pane')
     if pane is None or pane.get('state') != 'frozen' or pane.get('ySplit') != '1':
         raise ValueError(f'{kind} 上未冻结首行')
+    if manual:
+        visible = len(SCREEN_VISIBLE if kind == 'screenshot' else INVOICE_VISIBLE)
+        hidden = {index for col in doc.findall(f'{MAIN_NS}cols/{MAIN_NS}col') if col.get('hidden') == '1'
+                  for index in range(int(col.attrib['min']), int(col.attrib['max']) + 1)}
+        if (pane.get('xSplit') != '1' or hidden.intersection(range(1, visible + 1))
+                or not set(range(visible + 1, len(headers) + 1)) <= hidden):
+            raise ValueError(f'{kind} 的冻结列或隐藏辅助列缺失')
+        sheet_columns = {name: col for col, name in header.items() if name}
+        table_end = xl_cell_to_rowcol(table.attrib['ref'].split(':')[-1])[1] + 1
+        for field in checkbox_fields(kind):
+            storage = sheet_columns.get(checkbox_value_column(field))
+            if not storage:
+                raise ValueError(f'{kind} 缺少 {field} 的 Boolean 储存列')
+            storage_index = xl_cell_to_rowcol(storage + '1')[1] + 1
+            if storage_index <= table_end or storage_index not in hidden:
+                raise ValueError(f'{kind} 的 Boolean 储存列须隐藏在表格之外')
     if kind in PARSE_KINDS and not doc.findall(f'{MAIN_NS}conditionalFormatting/{MAIN_NS}cfRule'):
         raise ValueError(f'{kind} 缺少条件格式规则')
     if kind == 'screenshot':
@@ -613,9 +795,13 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
             raise ValueError('替票状态下拉框缺失或选项不正确')
 
     notes = sheet_notes(archive, sheet, relationships)
-    if INVOICE_CHECKBOX in columns:
-        styles = checkbox_styles(archive)
+    if manual or INVOICE_CHECKBOX in columns:
         cells = {cell.attrib['r']: cell for cell in doc.iter(f'{MAIN_NS}c')}
+    if manual:
+        controls = checkbox_controls(archive, sheet, doc, relationships)
+        expected_controls = {}
+    elif INVOICE_CHECKBOX in columns:
+        styles = checkbox_styles(archive)
     links = {}
     for link in doc.findall(f'{MAIN_NS}hyperlinks/{MAIN_NS}hyperlink'):
         relationship = relationships.get(link.get(REL_ID), {})
@@ -625,7 +811,7 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
         address = link.attrib['ref']
         if address in links:
             raise ValueError(f'单元格 {address} 有重复证据链接')
-        links[address] = relationship['Target'].replace('\\', '/')
+        links[address] = unquote(relationship['Target']).replace('\\', '/')
 
     record_col = columns['来源文件编号' if kind == 'unclassified' else '记录编号']
     data_rows = {row[record_col]: (index, row) for index, row in rows.items() if row.get(record_col)}
@@ -633,13 +819,14 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
             or len(data_rows) != sum(bool(row.get(record_col)) for row in rows.values())):
         raise ValueError(f'{kind} 的工作表记录与来源清单不符')
     expected_links = {}
+    formulas = detail_formulas(kind) if manual else {}
     link_col = columns['源文件']
-    for record_id, (entry, order) in expected.items():
+    for record_id, (entry, order, position, key) in expected.items():
         index, row = data_rows[record_id]
-        conflict = entry.get('group') in group_conflicts
+        conflict = bool(groups.get(entry.get('group'), {}).get('conflict_reasons'))
         address = link_col + index
         if entry.get('evidence'):
-            expected_links[address] = evidence_link_target(entry['evidence'])
+            expected_links[address] = entry['evidence']
         elif row.get(link_col) != '证据不可用':
             raise ValueError(f'{record_id} 缺少证据异常状态')
         if kind == 'unclassified':
@@ -649,10 +836,33 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
                     or row.get('D') != (str(entry['size']) if entry.get('size') is not None else None)):
                 raise ValueError(f'{record_id} 的待分类记录不完整')
             continue
-        note_col = columns['重复处理结果'] if conflict else link_col
+        if manual:
+            data = detail_data(entry, position, order, key, groups)
+            for field in (REPEAT, ROW_KEY, *(('来源文件编号', '订单拆分状态') if kind == 'screenshot' else ())):
+                if row.get(columns[field]) != data[field]:
+                    raise ValueError(f'{record_id} 的 {field} 与来源不符')
+            for field in checkbox_fields(kind):
+                address = columns[field] + index
+                checkbox = cells.get(address)
+                if (checkbox is None or checkbox.get('t') != 'b'
+                        or checkbox.find(f'{MAIN_NS}f') is None or checkbox.findtext(f'{MAIN_NS}v') not in ('0', '1')):
+                    raise ValueError(f'{record_id} 缺少 {field} 的 Boolean 复选框值')
+                col, storage_row = checkbox_storage_cell(row, sheet_columns, field)
+                expected_controls[address] = col + storage_row
+                prior_cell(rows.get(storage_row, {}), cells, col, storage_row, boolean=True)
+                baseline = EDITABLE[kind][field]
+                if prior_cell(row, cells, columns[baseline], index, boolean=True) != data[baseline]:
+                    raise ValueError(f'{record_id} 的 {field} 初始值不符')
+            for field in formulas:
+                cell = cells.get(columns[field] + index)
+                if cell is None or cell.find(f'{MAIN_NS}f') is None:
+                    raise ValueError(f'{record_id} 缺少 {field} 公式')
+        note_col = columns[REPEAT if manual else '重复处理结果'] if conflict else link_col
         text = notes.get(note_col + index, '')
         if (entry['issues'] and not text) or (entry.get('parse_failed') and '解析失败:' not in text):
             raise ValueError(f'{record_id} 缺少异常 Notes')
+        if manual:
+            continue
         if kind == 'screenshot':
             included = '待核实' if conflict else '是' if order and entry.get('representative', True) else '否'
             if (row.get(columns['统计计入']) != included
@@ -670,25 +880,27 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
             checkbox = cells.get(address)
             baseline = cells.get(columns[INVOICE_BASELINE] + index)
             inclusion = cells.get(columns['统计计入'] + index)
-            default, _, _ = invoice_replacement(entry)
+            default = '替票' in PurePosixPath(entry['path']).name
             if (checkbox is None or checkbox.get('t') != 'b' or checkbox.get('s') not in styles
                     or checkbox.find(f'{MAIN_NS}f') is not None
                     or row.get(columns[INVOICE_CHECKBOX]) not in ('0', '1')
                     or baseline is None or baseline.get('t') != 'b'
                     or row.get(columns[INVOICE_BASELINE]) != str(int(default))
-                    or row.get(columns[INVOICE_SOURCE]) != invoice_source_key(entry)):
+                    or row.get(columns[INVOICE_SOURCE]) != source_key(entry)):
                 raise ValueError(f'{record_id} 的原生替票复选框或来源基准缺失')
             if (inclusion is None or inclusion.find(f'{MAIN_NS}f') is None
                     or row.get(columns['统计计入']) not in ('是', '否', '待核实')):
                 raise ValueError(f'{record_id} 缺少自动计算的统计计入状态')
+    if manual and (controls != expected_controls or len(set(controls.values())) != len(controls)):
+        raise ValueError(f'{kind} 缺少表单复选框或关联的 Boolean 单元格不符')
     if links != expected_links:
         raise ValueError(f'{kind} 的工作簿链接与对应证据副本不匹配')
 
 
 def verify_workbook(workbook, evidence_root, result):
     from workbook import (
-        FILE_METRICS, INVOICE_SUMMARY_LAYOUT, SHEET_NAMES, UNCLASSIFIED, file_counts, invoice_headers,
-        invoice_id, screenshot_headers, screenshot_id,
+        FILE_METRICS, INVOICE_SUMMARY_LAYOUT, LAYOUT_VERSION, SHEET_NAMES, SUMMARY_FILE_ROW, SUMMARY_TOTAL_ROW,
+        UNCLASSIFIED, detail_records, file_counts, invoice_headers, invoice_id, screenshot_headers, screenshot_id,
     )
 
     layout_version = result.get('layout_version', 1)
@@ -699,7 +911,9 @@ def verify_workbook(workbook, evidence_root, result):
     if current:
         details.append(('unclassified', UNCLASSIFIED))
     expected = {kind: {} for kind, _ in details}
-    conflicts = {group['id'] for group in result['groups'] if group['conflict_reasons']}
+    manual = layout_version >= LAYOUT_VERSION
+    groups = {group['id']: group for group in result['groups']}
+    copies = set()
     for entry in result['files']:
         kind = entry.get('kind')
         if kind not in expected or entry.get('removed'):
@@ -707,19 +921,25 @@ def verify_workbook(workbook, evidence_root, result):
         if evidence := entry.get('evidence'):
             if entry.get('copy_failed') or entry.get('evidence_failed'):
                 raise ValueError(f"{entry['id']} 的证据异常状态与链接矛盾")
-            safe_evidence(evidence_root, evidence)
+            copy = safe_evidence(evidence_root, evidence)
+            if manual:
+                if copy in copies:
+                    raise ValueError('不同来源不应共享同一个证据副本')
+                copies.add(copy)
+                if entry.get('original_sha256') and digest(copy) != entry['original_sha256']:
+                    raise ValueError(f"{entry['id']} 的证据文件内容与原始扫描清单不符")
             if kind == 'unclassified' and evidence != Path(
                     '证据文件', EVIDENCE[kind], entry['id'], Path(entry['path']).name).as_posix():
                 raise ValueError(f"{entry['id']} 的待分类归档路径有误")
         elif not (entry.get('copy_failed') or entry.get('evidence_failed')
                   or any(issue.startswith(('证据复制失败:', '证据无法验证:')) for issue in entry['issues'])):
             raise ValueError(f"{entry['id']} 缺少证据副本或异常说明")
-        if kind == 'screenshot':
-            expected[kind].update((screenshot_id(entry, index), (entry, order))
-                                  for index, order in enumerate(entry['orders'] or [None], 1))
+        if kind == 'unclassified':
+            expected[kind][entry['id']] = entry, None, None, None
         else:
-            record_id = invoice_id(entry) if kind == 'invoice' else entry['id']
-            expected[kind][record_id] = (entry, None)
+            for index, order, key in detail_records(entry):
+                identifier = screenshot_id(entry, index) if kind == 'screenshot' else invoice_id(entry)
+                expected[kind][identifier] = entry, order, index, key
 
     with ZipFile(workbook) as archive_file:
         doc = ElementTree.fromstring(archive_file.read('xl/workbook.xml'))
@@ -739,7 +959,13 @@ def verify_workbook(workbook, evidence_root, result):
                 raise ValueError(f'{name} 含有 Excel 公式错误')
             rows = workbook_rows(doc, strings)
             if index == 0:
-                if replacement_summary:
+                if manual:
+                    required_rows = [*range(10, 17), *range(19, 26), *range(28, 32), *range(34, 49),
+                                     *range(SUMMARY_FILE_ROW, SUMMARY_FILE_ROW + len(FILE_METRICS)), SUMMARY_TOTAL_ROW]
+                    if (formulas.get(f'C{SUMMARY_TOTAL_ROW}') != 'C12+C20'
+                            or rows.get(str(SUMMARY_TOTAL_ROW), {}).get('B') != '全部金额'):
+                        raise ValueError('全部金额公式或指标缺失')
+                elif replacement_summary:
                     required_rows = [*range(10, 17), *range(19, 26), *range(28, 48), 50]
                     if (formulas.get('C50') != 'C12+C20' or rows.get('50', {}).get('B') != '全部金额'):
                         raise ValueError('全部金额公式或指标缺失')
@@ -749,12 +975,13 @@ def verify_workbook(workbook, evidence_root, result):
                     raise ValueError('总览统计公式缺失')
                 if current:
                     counts = file_counts(result['files'])
-                    for row, (key, label) in enumerate(FILE_METRICS, 43 if replacement_summary else 36):
+                    start = SUMMARY_FILE_ROW if manual else 43 if replacement_summary else 36
+                    for row, (key, label) in enumerate(FILE_METRICS, start):
                         if rows[str(row)].get('B') != label or rows[str(row)].get('C') != str(counts[key]):
                             raise ValueError(f'总览统计与文件结果不符: {label}')
             else:
                 kind, headers = details[index - 1]
-                verify_detail(archive_file, sheet, doc, rows, headers, kind, conflicts, expected[kind])
+                verify_detail(archive_file, sheet, doc, rows, headers, kind, groups, expected[kind])
 
 
 def preview(args):
@@ -775,7 +1002,7 @@ def preview(args):
             parse_record(entry, payload)
 
     if previous := getattr(args, 'previous_workbook', None):
-        previous_invoice_edits(previous, files)
+        result['inheritance_warnings'] = previous_workbook_edits(previous.resolve(), files)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix='.发票预览-', dir=output.parent) as temp:
@@ -784,93 +1011,18 @@ def preview(args):
         result.update(groups=duplicate_groups(files), phase='preview', layout_version=LAYOUT_VERSION)
         write_workbook(staging / WORKBOOK, result)
         verify_workbook(staging / WORKBOOK, staging, result)
-        result['workbook_sha256'] = digest(staging / WORKBOOK)
         staging.rename(output)
     save_json(target, result)
     return report(result)
 
 
 def finish(args):
-    from workbook import write_workbook
-
     target = args.run / 'result.json'
     result = read_json(target)
-    output = Path(result['output'])
-    if result['phase'] == 'final':
-        if result['decision'] != args.decision:
-            raise ValueError('本次运行已按用户决定完成')
-        return report(result)
-    source = Path(result['input']).resolve()
-    if output.resolve().is_relative_to(source) or source.is_relative_to(output.resolve()):
-        raise ValueError('去重输出目录与原始输入重叠')
-    manifest = read_json(args.run / 'manifest.json')
-    if (manifest['input'], manifest['output']) != (result['input'], result['output']):
-        raise ValueError('去重目录与原始扫描清单不符')
-    verify_groups(result)
-    workbook = safe_evidence(output, WORKBOOK)
-    if digest(workbook) != result['workbook_sha256']:
-        raise ValueError('初步工作簿已被修改，停止更新以保留已编辑的数据')
-
-    groups = {group['id']: group for group in result['groups']}
-    members = defaultdict(list)
-    for entry in result['files']:
-        if entry.get('group'):
-            members[entry['group']].append(entry)
-    removals = []
-    available = {}
-    for entry in result['files']:
-        if entry.get('evidence'):
-            try:
-                available[entry['id']] = safe_evidence(output, entry['evidence'])
-            except (ValueError, OSError) as error:
-                entry['evidence_failed'] = True
-                entry['issues'].append(f'证据无法验证: {error}')
-                entry.pop('evidence')
-    if len(set(available.values())) != len(available):
-        raise ValueError('不同来源不应共享同一个证据副本')
-    for group_id, group in groups.items():
-        group['removed_records'] = group['removed_evidence'] = 0
-        if args.decision != 'deduplicate' or group['conflict_reasons'] or not group['removable_evidence']:
-            continue
-        if any(entry['id'] not in available for entry in members[group_id]):
-            group['deduplication_issue'] = '证据无法验证，保留组内记录和可用证据'
-            continue
-        for entry in members[group_id]:
-            if entry['representative']:
-                continue
-            entry['removed'] = True
-            removals.append(available[entry['id']])
-            group['removed_records'] += row_count(entry)
-            group['removed_evidence'] += 1
-
-    result.update(phase='final', decision=args.decision)
-    result.setdefault('layout_version', 1)
-    with TemporaryDirectory(prefix='.发票更新-', dir=output.parent) as temp:
-        staging = Path(temp)
-        updated = staging / WORKBOOK
-        write_workbook(updated, result)
-        verify_workbook(updated, output, result)
-        result['workbook_sha256'] = digest(updated)
-        updated_state = target.with_suffix('.tmp')
-        workbook_backup = staging / 'preview.xlsx'
-        shutil.copyfile(workbook, workbook_backup)
-        updated_state.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
-        moved = []
-        published = False
-        try:
-            for index, original in enumerate(removals, 1):
-                backup = staging / f'evidence-{index}'
-                original.rename(backup)
-                moved.append((original, backup))
-            updated.replace(workbook)
-            published = True
-            updated_state.replace(target)
-        except OSError:
-            if published:
-                workbook_backup.replace(workbook)
-            for original, backup in reversed(moved):
-                backup.rename(original)
-            raise
+    verify_result(args.run, result)
+    if result['phase'] != 'final':
+        result['phase'] = 'final'
+        save_json(target, result)
     return report(result)
 
 
@@ -885,7 +1037,8 @@ def verify_sources(manifest, result):
     for original in manifest['files']:
         record = files[original['id']]
         name = original['path']
-        if record['path'] != name or not isinstance(record.get('issues'), list):
+        if (record['path'] != name or record.get('original_sha256') != original.get('original_sha256')
+                or not isinstance(record.get('issues'), list)):
             raise ValueError(f"{original['id']} 的来源或处理结果不完整")
         kind = record.get('kind')
         allowed = set(EVIDENCE) if original.get('ext') in IMAGES else {'invoice', 'unclassified'}
@@ -916,6 +1069,8 @@ def verify_sources(manifest, result):
 
 
 def verify_groups(result):
+    from workbook import LAYOUT_VERSION
+
     files = result['files']
     groups = {group['id']: group for group in result['groups']}
     partitions = duplicate_partitions(files)
@@ -938,37 +1093,28 @@ def verify_groups(result):
         conflicted = bool(group['conflict_reasons'])
         if conflict_reasons(kind, members, legacy=legacy) and not conflicted:
             raise ValueError(f'{group_id} 的重复组冲突保护缺失')
-        reps = [entry['id'] for entry in members if entry.get('representative')]
-        removed = [entry for entry in members if entry.get('removed')]
-        if conflicted:
-            if reps or group['representative'] is not None or group['removable_evidence'] or removed:
-                raise ValueError(f'{group_id} 的冲突组被错误纳入统计或去重')
-        elif len(reps) != 1 or reps[0] != group['representative']:
-            raise ValueError(f'{group_id} 缺少唯一的统计代表来源')
-        if removed and (result.get('decision') != 'deduplicate'
-                        or len(removed) != len(members) - 1
-                        or any(entry.get('representative') or not entry.get('evidence') for entry in removed)):
-            raise ValueError(f'{group_id} 有未经确认或无证据的去重记录')
-        if group.get('removed_evidence', 0) != len(removed) or group.get('removed_records', 0) != sum(
-                map(row_count, removed)):
-            raise ValueError(f'{group_id} 的实际去重数量不一致')
+        if result.get('layout_version', 1) >= LAYOUT_VERSION:
+            if group['conflict_reasons'] != conflict_reasons(kind, members):
+                raise ValueError(f'{group_id} 的冲突原因与解析结果不符')
+        elif any(entry.get('removed') for entry in members) and conflicted:
+            raise ValueError(f'{group_id} 的旧版冲突组缺少记录')
     for entry in files:
-        group_id = entry.get('group')
-        if group_id is not None and entry['id'] not in grouped_sources:
+        if entry.get('group') is not None and entry['id'] not in grouped_sources:
             raise ValueError(f"{entry['id']} 不属于任何有效重复组")
-        if group_id is None and (entry.get('removed') or entry.get('representative') is False):
-            raise ValueError(f"{entry['id']} 的非重复文件被标记为去重或不计入")
+        if result.get('layout_version', 1) >= LAYOUT_VERSION and entry.get('removed'):
+            raise ValueError(f"{entry['id']} 的明细和证据必须保留")
+
+
+def verify_result(run, result):
+    output = Path(result['output'])
+    verify_sources(read_json(run / 'manifest.json'), result)
+    verify_groups(result)
+    verify_workbook(safe_evidence(output, WORKBOOK), output, result)
 
 
 def verify(args):
     result = read_json(args.run / 'result.json')
-    output = Path(result['output'])
-    verify_sources(read_json(args.run / 'manifest.json'), result)
-    verify_groups(result)
-    verify_workbook(output / WORKBOOK, output, result)
-    for entry in result['files']:
-        if entry.get('removed') and (output / entry['evidence']).exists():
-            raise ValueError(f"{entry['id']} 的多余证据副本仍存在")
+    verify_result(args.run, result)
     return report(result)
 
 
@@ -988,9 +1134,7 @@ def main():
             command.add_argument('--classification', type=Path, required=True)
         elif action is preview:
             command.add_argument('--parsed', type=Path, required=True)
-            command.add_argument('--previous-workbook', type=Path, help='重跑时继承上一份工作簿的发票替票选择')
-        elif action is finish:
-            command.add_argument('--decision', choices=('keep', 'deduplicate'), required=True)
+            command.add_argument('--previous-workbook', type=Path, help='重跑时继承上一份工作簿的人工修改、备注和 Notes')
     args = parser.parse_args()
     args.run = args.run.resolve()
     try:

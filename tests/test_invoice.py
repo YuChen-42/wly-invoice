@@ -14,8 +14,12 @@ from zipfile import ZipFile
 SCRIPTS = Path(__file__).resolve().parents[1] / 'wly-invoice-organization' / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 
-from invoice import MAIN_NS, checkbox_styles, digest, finish, prepare, preview, read_json, save_json, scan, verify
-from workbook import write_workbook
+from invoice import (MAIN_NS, checkbox_controls, digest, finish, prepare, preview, read_json, save_json,
+                     scan, sheet_relationships, verify)
+import xlsxwriter
+
+from workbook import (FILE_METRICS, SUMMARY_TOTAL_ROW, detail_sheet, file_counts, formats,
+                      invoice_headers, link, screenshot_headers, source_key, unclassified_sheet)
 
 
 class InvoiceWorkflowTest(unittest.TestCase):
@@ -80,9 +84,8 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertEqual(sum(bool(group['conflict_reasons'])
                              for group in initial['duplicate_groups']), 2)
         self.assertEqual(initial['source_count'], 10)
-        self.assertEqual(initial['counted_orders'], 2)
-        self.assertEqual(initial['amounts_to_review'], 1)
-        self.assertEqual(initial['unique_invoice_numbers'], 1)
+        summary = self.sheet_values(initial['workbook'], 1)
+        self.assertEqual([summary[cell] for cell in ('C11', 'C34', 'C19')], ['6', '2', '4'])
         return run
 
     def assert_originals_unchanged(self):
@@ -97,33 +100,40 @@ class InvoiceWorkflowTest(unittest.TestCase):
         manifest = read_json(run / 'manifest.json')
         self.assertEqual(Path(manifest['output']), self.root / 'output' / 'scan' / '发票整理结果')
 
-    def test_keep_and_deduplicate(self):
-        for decision, expected in [('keep', (7, 4, 9)), ('deduplicate', (5, 3, 7))]:
-            with self.subTest(decision=decision):
-                run = self.prepare_preview(decision)
-                finish(Namespace(run=run, decision=decision))
-                result = verify(Namespace(run=run))
-                self.assertEqual(result['counted_orders'], 2)
-                self.assertEqual(result['unique_invoice_numbers'], 1)
-                copies = sum(entry['evidence'] is not None for entry in result['files'])
-                self.assertEqual((result['screenshot_rows'], result['invoice_rows'], copies), expected)
-                with ZipFile(result['workbook']) as workbook:
-                    screenshot_links = workbook.read('xl/worksheets/_rels/sheet2.xml.rels').decode()
-                    invoice_links = workbook.read('xl/worksheets/_rels/sheet3.xml.rels').decode()
-                    self.assertIn(r'证据文件\图片截图\演示平台_001.png', screenshot_links)
-                    self.assertIn('duplicate%20%231.pdf', invoice_links)
-                self.assert_originals_unchanged()
+    def test_all_duplicate_rows_and_evidence_remain_after_finish(self):
+        run = self.prepare_preview('keep')
+        state = read_json(run / 'result.json')
+        path = Path(state['output']) / '发票汇总.xlsx'
+        old = path.read_bytes()
+        result = finish(Namespace(run=run))
+        self.assertEqual(verify(Namespace(run=run)), result)
+        self.assertEqual(finish(Namespace(run=run)), result)
+        self.assertEqual(path.read_bytes(), old)
+        self.assertEqual((result['screenshot_rows'], result['invoice_rows']), (7, 4))
+        self.assertEqual([result[name] for name in ('duplicate_screenshot_groups', 'duplicate_screenshot_records',
+                                                    'duplicate_invoice_groups', 'duplicate_invoice_records',
+                                                    'conflict_groups')], [2, 6, 2, 4, 2])
+        for file in result['files']:
+            if file['kind']:
+                self.assertEqual((path.parent / file['evidence']).read_bytes(), self.input_bytes[file['source']])
+        self.assertNotIn('representative', str(state))
+        with ZipFile(path) as workbook:
+            self.assertIn(r'证据文件\图片截图\演示平台_001.png',
+                          workbook.read('xl/worksheets/_rels/sheet2.xml.rels').decode())
+            self.assertIn('duplicate%20%231.pdf', workbook.read('xl/worksheets/_rels/sheet3.xml.rels').decode())
+        self.assert_originals_unchanged()
 
-    def test_missing_representative_preserves_other_copy(self):
+    def test_missing_duplicate_evidence_blocks_finish_without_touching_other_copies(self):
         run = self.prepare_preview('missing')
         result = read_json(run / 'result.json')
         entry = next(item for item in result['files'] if item['path'] == 'a.png')
-        (Path(result['output']) / entry['evidence']).unlink()
-        final = finish(Namespace(run=run, decision='deduplicate'))
-        self.assertTrue(any(group.get('deduplication_issue') for group in final['duplicate_groups']))
-        self.assertEqual(final['screenshot_rows'], 7)
-        self.assertTrue(next(item for item in final['files'] if item['source'] == 'b.png')['evidence'])
-        verify(Namespace(run=run))
+        root = Path(result['output'])
+        (root / entry['evidence']).unlink()
+        with self.assertRaisesRegex(ValueError, '证据文件'):
+            finish(Namespace(run=run))
+        self.assertEqual(read_json(run / 'result.json')['phase'], 'preview')
+        other = next(item for item in result['files'] if item['path'] == 'b.png')
+        self.assertTrue((root / other['evidence']).is_file())
         self.assert_originals_unchanged()
 
     def prepare_mixed(self, files, kinds, parsed, batch='mixed'):
@@ -154,6 +164,11 @@ class InvoiceWorkflowTest(unittest.TestCase):
             values[cell.get('r')] = strings[int(value)] if cell.get('t') == 's' else value
         return values
 
+    def form_controls(self, archive, number):
+        sheet = f'xl/worksheets/sheet{number}.xml'
+        doc = ElementTree.fromstring(archive.read(sheet))
+        return checkbox_controls(archive, sheet, doc, sheet_relationships(archive, sheet))
+
     def test_screenshot_rows_follow_orders_and_share_evidence(self):
         name = 'same-shop.png'
         # Synthetic Agent input: two cards from one shop, with two products in the first card.
@@ -168,27 +183,27 @@ class InvoiceWorkflowTest(unittest.TestCase):
             ]},
         })
         preview(Namespace(run=run, parsed=run / 'parsed.json'))
-        final = finish(Namespace(run=run, decision='keep'))
+        final = finish(Namespace(run=run))
         self.assertEqual(verify(Namespace(run=run)), final)
         self.assertEqual(final['screenshot_rows'], 2)
-        self.assertEqual(final['counted_orders'], 2)
-        self.assertEqual(final['amounts_to_review'], 1)
+        self.assertEqual(self.sheet_values(final['workbook'], 1)['C11'], '2')
+        self.assertEqual(self.sheet_values(final['workbook'], 1)['C34'], '1')
         rows = self.sheet_values(final['workbook'], 2)
-        self.assertNotEqual(rows['C2'], rows['C3'])
-        self.assertEqual(rows['D2'], rows['D3'])
-        self.assertEqual((rows['F2'], rows['F3']), ('正常', '正常'))
-        self.assertEqual((rows['G2'], rows['H2']), ('38.5', '识别正常'))
-        self.assertEqual((rows.get('G3'), rows['H3']), (None, '待人工核实'))
-        self.assertEqual(rows['N2'], rows['N3'])
-        self.assertEqual((rows['A1'], rows['B1']), ('店铺名称', '商品名称'))
-        self.assertEqual((rows['A2'], rows['B2']), ('示例店铺', '文件夹\n笔记本'))
-        self.assertEqual((rows.get('A3'), rows.get('B3')), (None, None))
+        self.assertNotEqual(rows['D2'], rows['D3'])
+        self.assertEqual(rows['E2'], rows['E3'])
+        self.assertEqual((rows['G2'], rows['G3']), ('正常', '正常'))
+        self.assertEqual((rows['H2'], rows['I2']), ('38.5', '识别正常'))
+        self.assertEqual((rows.get('H3'), rows['I3']), (None, '待人工核实'))
+        self.assertEqual(rows['M2'], rows['M3'])
+        self.assertEqual((rows['B1'], rows['C1']), ('店铺名称', '商品名称'))
+        self.assertEqual((rows['B2'], rows['C2']), ('示例店铺', '文件夹\n笔记本'))
+        self.assertEqual((rows.get('B3'), rows.get('C3')), (None, None))
         with ZipFile(final['workbook']) as workbook:
             sheet = workbook.read('xl/worksheets/sheet2.xml')
-            self.assertIn(b'$E2&lt;&gt;$O2', sheet)
-            self.assertIn(b'ISNUMBER($G2)', sheet)
-            self.assertIn(b'ISNUMBER($P2)', sheet)
-            self.assertIn(b'<hyperlink ref="N2"', sheet)
+            self.assertIn(b'NOT(EXACT($F2,$Q2))', sheet)
+            self.assertIn(b'ISNUMBER($H2)', sheet)
+            self.assertIn(b'ISNUMBER($R2)', sheet)
+            self.assertIn(b'<hyperlink ref="M2"', sheet)
         root = Path(final['workbook']).parent
         evidence = root / final['files'][0]['evidence']
         self.assertEqual(list(evidence.parent.iterdir()), [evidence])
@@ -203,43 +218,43 @@ class InvoiceWorkflowTest(unittest.TestCase):
             'unreadable.png': {'platform': '演示平台', 'orders': None},
         })
         preview(Namespace(run=run, parsed=run / 'parsed.json'))
-        final = finish(Namespace(run=run, decision='keep'))
+        final = finish(Namespace(run=run))
         self.assertEqual(verify(Namespace(run=run)), final)
         self.assertEqual(final['screenshot_rows'], 3)
-        self.assertEqual(final['counted_orders'], 1)
+        self.assertEqual(self.sheet_values(final['workbook'], 1)['C11'], '1')
         self.assertEqual(final['parse_failed_screenshots'], 0)
         rows = self.sheet_values(final['workbook'], 2)
-        self.assertEqual((rows['E2'], rows['F2'], rows['G2']), ('待识别平台', '正常', '8'))
-        self.assertEqual(rows['D2'], rows['D3'])
-        self.assertEqual(rows['N2'], rows['N3'])
-        self.assertEqual(rows['E4'], '演示平台')
+        self.assertEqual((rows['F2'], rows['G2'], rows['H2']), ('待识别平台', '正常', '8'))
+        self.assertEqual(rows['E2'], rows['E3'])
+        self.assertEqual(rows['M2'], rows['M3'])
+        self.assertEqual(rows['F4'], '演示平台')
         for row in (3, 4):
-            self.assertEqual(rows[f'F{row}'], '待人工拆分')
-            self.assertIsNone(rows.get(f'G{row}'))
-            self.assertEqual(rows[f'H{row}'], '不适用')
-            self.assertEqual(rows[f'M{row}'], '否')
-            self.assertEqual((rows.get(f'A{row}'), rows.get(f'B{row}')), (None, None))
+            self.assertEqual(rows[f'G{row}'], '待人工拆分')
+            self.assertIsNone(rows.get(f'H{row}'))
+            self.assertEqual(rows[f'I{row}'], '不适用')
+            self.assertEqual(rows[f'A{row}'], '1')
+            self.assertEqual((rows.get(f'B{row}'), rows.get(f'C{row}')), (None, None))
         root = Path(final['workbook']).parent
         for item in final['files']:
             self.assertEqual((root / item['evidence']).read_bytes(), files[item['source']])
 
-    def test_partial_screenshot_duplicate_keeps_platform_and_blocks_deduplication(self):
+    def test_partial_screenshot_duplicate_keeps_platform_and_marks_conflict(self):
         files = dict.fromkeys(('first.png', 'second.png'), b'identical partial screenshots')
         record = {'platform': '演示平台', 'orders': [{'amount': '5.00', 'boundary': '20-90'}, None]}
         run, source, _ = self.prepare_mixed(files, dict.fromkeys(files, 'screenshot'),
                                             dict.fromkeys(files, record))
         preview(Namespace(run=run, parsed=run / 'parsed.json'))
-        final = finish(Namespace(run=run, decision='deduplicate'))
+        final = finish(Namespace(run=run))
         self.assertEqual(verify(Namespace(run=run)), final)
         self.assertEqual(final['parse_failed_screenshots'], 0)
         self.assertEqual(final['screenshot_rows'], 4)
-        self.assertEqual(final['counted_orders'], 0)
+        self.assertEqual(self.sheet_values(final['workbook'], 1)['C11'], '2')
         group, = final['duplicate_groups']
         self.assertIn('组内截图无法确认订单拆分，待人工核实', group['conflict_reasons'])
-        self.assertIsNone(group['representative'])
-        self.assertEqual(group['removed_evidence'], 0)
         rows = self.sheet_values(final['workbook'], 2)
-        self.assertTrue(all(rows[f'E{row}'] == '演示平台' for row in range(2, 6)))
+        self.assertTrue(all(rows[f'F{row}'] == '演示平台' for row in range(2, 6)))
+        self.assertTrue(all(rows[f'K{row}'] == '重复冲突 DUP-001' and rows[f'A{row}'] == '1'
+                            for row in range(2, 6)))
         self.assertEqual({name: (source / name).read_bytes() for name in files}, files)
 
     def test_parse_failures_are_isolated_and_partial_orders_survive(self):
@@ -260,19 +275,19 @@ class InvoiceWorkflowTest(unittest.TestCase):
         files = {name: name.encode() for name in kinds}
         run, source, _ = self.prepare_mixed(files, kinds, records)
         initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
-        final = finish(Namespace(run=run, decision='keep'))
+        final = finish(Namespace(run=run))
         self.assertEqual(verify(Namespace(run=run)), final)
         self.assertEqual(initial['screenshot_rows'], 5)
-        self.assertEqual(final['counted_orders'], 3)
+        self.assertEqual(self.sheet_values(final['workbook'], 1)['C11'], '3')
         self.assertEqual(final['parse_failed_screenshots'], 2)
         self.assertEqual(final['parse_failed_invoices'], 5)
-        self.assertEqual(final['unique_invoice_numbers'], 1)
+        self.assertEqual(self.sheet_values(final['workbook'], 1)['C19'], '6')
         rows = self.sheet_values(final['workbook'], 2)
         self.assertEqual(list(rows.values()).count('待人工拆分'), 2)
         self.assertIn('2', rows.values())
         self.assertIn('3', rows.values())
-        self.assertEqual((rows['A6'], rows['B6']), ('演示店铺', '白纸'))
-        self.assertEqual(self.sheet_values(final['workbook'], 3)['B4'], '00003')
+        self.assertEqual((rows['B6'], rows['C6']), ('演示店铺', '白纸'))
+        self.assertEqual(self.sheet_values(final['workbook'], 3)['C4'], '00003')
         reasons = {item['source']: ' '.join(item['issues']) for item in final['files']}
         self.assertIn('订单结构无法解析', reasons['bad.png'])
         self.assertIn('金额格式无法验证', reasons['bad.pdf'])
@@ -293,11 +308,11 @@ class InvoiceWorkflowTest(unittest.TestCase):
             'receipt.png': {'platform': '演示平台', 'orders': [{'amount': '4.00'}]},
         })
         preview(Namespace(run=run, parsed=run / 'parsed.json'))
-        final = finish(Namespace(run=run, decision='deduplicate'))
+        final = finish(Namespace(run=run))
         self.assertEqual(verify(Namespace(run=run)), final)
         self.assertEqual(final['unclassified_files'], 3)
         self.assertEqual(final['unsupported_files'], 1)
-        self.assertEqual(final['counted_orders'], 1)
+        self.assertEqual(self.sheet_values(final['workbook'], 1)['C11'], '1')
         self.assertEqual(final['invoice_rows'], 0)
         self.assertEqual(final['duplicate_groups'], [])
         root = Path(final['workbook']).parent
@@ -311,7 +326,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertEqual(self.sheet_values(final['workbook'], 4)['B2'], 'same.png')
         self.assertEqual(self.sheet_values(final['workbook'], 4)['B3'], 'same.png')
         summary = self.sheet_values(final['workbook'], 1)
-        self.assertEqual([summary[f'C{row}'] for row in range(43, 48)], ['3', '0', '0', '1', '0'])
+        self.assertEqual([summary[f'C{row}'] for row in range(50, 55)], ['3', '0', '0', '1', '0'])
         with ZipFile(final['workbook']) as workbook:
             self.assertIn('证据文件\\待分类\\SRC-001\\same.png'.encode(),
                           workbook.read('xl/worksheets/_rels/sheet4.xml.rels'))
@@ -335,20 +350,20 @@ class InvoiceWorkflowTest(unittest.TestCase):
         files = {name: f'synthetic file {name}'.encode() for name in parsed}
         run, _, _ = self.prepare_mixed(files, dict.fromkeys(files, 'invoice'), parsed)
         preview(Namespace(run=run, parsed=run / 'parsed.json'))
-        final = finish(Namespace(run=run, decision='keep'))
+        final = finish(Namespace(run=run))
         self.assertEqual(verify(Namespace(run=run)), final)
         self.assertEqual(final['invoice_rows'], 4)
-        self.assertEqual(final['unique_invoice_numbers'], 2)
+        self.assertEqual(self.sheet_values(final['workbook'], 1)['C19'], '4')
         group, = final['duplicate_groups']
         self.assertEqual(group['sources'], ['b-itinerary.pdf', 'c-itinerary-copy.pdf'])
         self.assertEqual(group['conflict_reasons'], [])
         rows = self.sheet_values(final['workbook'], 3)
-        self.assertEqual((rows['B1'], rows['C1'], rows['D1']),
+        self.assertEqual((rows['C1'], rows['D1'], rows['E1']),
                          ('发票号码', '项目名称', '价税合计（小写）'))
-        self.assertEqual((rows['B2'], rows['C2']), ('00064', '文具\n办公耗材'))
-        self.assertEqual((rows['B3'], rows['C3'], rows['D3'], rows['E3']),
+        self.assertEqual((rows['C2'], rows['D2']), ('00064', '文具\n办公耗材'))
+        self.assertEqual((rows['C3'], rows['D3'], rows['E3'], rows['F3']),
                          (itinerary['number'], itinerary['items'][0], '342.75', '正常'))
-        self.assertEqual((rows.get('B5'), rows.get('D5'), rows['E5'], rows['G5']),
+        self.assertEqual((rows.get('C5'), rows.get('E5'), rows['F5'], rows['H5']),
                          (None, None, '待人工核实', '待判断'))
         root = Path(final['workbook']).parent
         for item in final['files']:
@@ -365,15 +380,13 @@ class InvoiceWorkflowTest(unittest.TestCase):
             'two.pdf': {'number': None, 'items': ['项目'], 'amount': '10.00'},
         })
         preview(Namespace(run=run, parsed=run / 'parsed.json'))
-        final = finish(Namespace(run=run, decision='deduplicate'))
+        final = finish(Namespace(run=run))
         self.assertEqual(verify(Namespace(run=run)), final)
         self.assertEqual(len(final['duplicate_groups']), 1)
         group = final['duplicate_groups'][0]
         self.assertIn('解析失败', ' '.join(group['conflict_reasons']))
-        self.assertIsNone(group['representative'])
-        self.assertEqual(group['removed_evidence'], 0)
-        self.assertEqual(final['counted_orders'], 0)
-        self.assertEqual(final['unique_invoice_numbers'], 0)
+        self.assertEqual(self.sheet_values(final['workbook'], 1)['C11'], '1')
+        self.assertEqual(self.sheet_values(final['workbook'], 1)['C45'], '2')
         self.assertTrue(all(item['evidence'] for item in final['files']))
         self.assertEqual({name: (source / name).read_bytes() for name in files}, files)
 
@@ -394,7 +407,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
         run, source, _ = self.prepare_mixed({'unknown.pdf': b'12345'}, {'unknown.pdf': 'unclassified'}, {})
         with patch('invoice.input_file', side_effect=OSError('模拟复制失败')):
             preview(Namespace(run=run, parsed=run / 'parsed.json'))
-        final = finish(Namespace(run=run, decision='keep'))
+        final = finish(Namespace(run=run))
         self.assertEqual(verify(Namespace(run=run)), final)
         self.assertEqual(final['evidence_copy_failures'], 1)
         self.assertEqual(final['files'][0]['status'], '证据复制失败')
@@ -420,7 +433,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
         original = workbook.read_bytes()
         for part, before, after, message in [
             ('xl/worksheets/_rels/sheet4.xml.rels', b'unknown.pdf', b'wrong.pdf', '链接'),
-            ('xl/comments1.xml', b'ref="N2"', b'ref="N3"', 'Notes'),
+            ('xl/comments1.xml', b'ref="M2"', b'ref="M3"', 'Notes'),
             ('xl/workbook.xml', '待分类文件'.encode(), '其他'.encode(), '工作表'),
         ]:
             with self.subTest(part=part):
@@ -452,20 +465,19 @@ class InvoiceWorkflowTest(unittest.TestCase):
         run, source, state = self.prepare_mixed(files, dict.fromkeys(files, 'invoice'), parsed)
         initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
         workbook = Path(initial['workbook'])
-        final = finish(Namespace(run=run, decision='keep'))
+        final = finish(Namespace(run=run))
         self.assertEqual(verify(Namespace(run=run)), final)
         rows = self.sheet_values(workbook, 3)
-        self.assertEqual([rows[col + '1'] for col in 'ABCDEFGHIJK'],
-                         ['记录编号', '发票号码', '项目名称', '价税合计（小写）', '解析状态',
-                          '是否为替票', '是否重复', '重复组编号', '重复处理结果', '统计计入', '源文件'])
-        self.assertEqual(rows['O1'], '归档时重复组')
+        self.assertEqual([rows[col + '1'] for col in 'ABCDEFGHIJ'],
+                         ['是否计入', '记录编号', '发票号码', '项目名称', '价税合计（小写）',
+                          '解析状态', '是否为替票', '重复标识', '备注', '源文件'])
         with ZipFile(workbook) as archive:
-            styles = checkbox_styles(archive)
+            controls = self.form_controls(archive, 3)
             ws = ElementTree.fromstring(archive.read('xl/worksheets/sheet3.xml'))
             cells = {cell.attrib['r']: cell for cell in ws.iter(f'{MAIN_NS}c')}
             sheet_styles = ElementTree.fromstring(archive.read('xl/styles.xml'))
             formats = sheet_styles.find(f'{MAIN_NS}cellXfs')
-            checkbox_format = formats[int(cells['F2'].get('s'))]
+            checkbox_format = formats[int(cells['G2'].get('s'))]
             border = sheet_styles.find(f'{MAIN_NS}borders')[int(checkbox_format.get('borderId'))]
             self.assertEqual(border.find(f'{MAIN_NS}right/{MAIN_NS}color').get('rgb'), 'FFD5DEE8')
             self.assertIn(b'FFFFF2CC', archive.read('xl/styles.xml'))
@@ -473,168 +485,322 @@ class InvoiceWorkflowTest(unittest.TestCase):
             self.assertIn(b'showRowStripes="1"', archive.read('xl/tables/table2.xml'))
             self.assertNotIn('xl/comments1.xml', archive.namelist())
             for index, entry in enumerate(state['files'], 2):
-                self.assertEqual(rows[f'F{index}'], str(int(expected[entry['path']])))
-                self.assertEqual(rows[f'Q{index}'], rows[f'F{index}'])
-                self.assertEqual(cells[f'F{index}'].get('t'), 'b')
-                self.assertIn(cells[f'F{index}'].get('s'), styles)
-                self.assertEqual(rows[f'J{index}'], '是')
-                self.assertIsNone(cells[f'F{index}'].find(f'{MAIN_NS}f'))
+                self.assertEqual(rows[f'G{index}'], str(int(expected[entry['path']])))
+                self.assertEqual(rows[f'O{index}'], rows[f'G{index}'])
+                self.assertEqual(cells[f'G{index}'].get('t'), 'b')
+                self.assertTrue(rows[controls[f'G{index}']] == rows[f'G{index}'])
+                self.assertTrue(rows[controls[f'A{index}']] == rows[f'A{index}'])
+                self.assertEqual(rows[f'A{index}'], '1')
+                self.assertIsNone(rows[f'I{index}'])
+                self.assertIn('INDEX(', cells[f'G{index}'].findtext(f'{MAIN_NS}f'))
         self.assertEqual({name: (source / name).read_bytes() for name in files}, files)
 
-    def test_checkbox_edits_and_notes_survive_rerun_by_source_identity(self):
-        files = {'a-替票.pdf': b'original a', 'b.pdf': b'original b', 'changed.pdf': b'old original'}
-        record = {'items': ['示例'], 'amount': '20.00'}
-        parsed = {name: {**record, 'number': str(index)} for index, name in enumerate(files, 1)}
-        run, _, _ = self.prepare_mixed(files, dict.fromkeys(files, 'invoice'), parsed)
-        initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
-        finish(Namespace(run=run, decision='keep'))
-        workbook = Path(initial['workbook'])
-        # Start with an existing Notes part, then simulate saving toggled Boolean cells.
-        state = read_json(run / 'result.json')
-        state['files'][0]['replacement_edit'] = {'value': True, 'note': '确认以用户判断为准'}
-        write_workbook(workbook, state)
-        original = workbook.read_bytes()
-        with ZipFile(BytesIO(original)) as before, ZipFile(workbook, 'w') as after:
-            for part in before.namelist():
-                data = before.read(part)
-                if part == 'xl/worksheets/sheet3.xml':
-                    for index, checked in [(2, '0'), (3, '1'), (4, '1')]:
-                        data, matched = re.subn(rb'(<c r="F' + str(index).encode()
-                                               + rb'" s="\d+" t="b"><v>)[01](</v></c>)',
-                                               rb'\g<1>' + checked.encode() + rb'\2', data)
-                        self.assertEqual(matched, 1)
-                after.writestr(part, data)
-        saved = workbook.read_bytes()
-        files = {'0-新替票.pdf': b'new', **files, 'changed.pdf': b'changed content'}
-        # New file sorts first, so stable matching cannot be based on the source ID or row number.
-        parsed = {name: {**record, 'number': str(index)} for index, name in enumerate(files, 1)}
-        rerun, _, _ = self.prepare_mixed(files, dict.fromkeys(files, 'invoice'), parsed, 'retry')
+    def edit_workbook(self, path, changes, notes=None):
+        """Simulate Excel saving typed cells and Notes without changing the schema."""
+        with ZipFile(path) as original:
+            parts = {name: original.read(name) for name in original.namelist()}
+            controls = {number: self.form_controls(original, number) for number in changes}
+        for number, values in changes.items():
+            part = f'xl/worksheets/sheet{number}.xml'
+            sheet = ElementTree.fromstring(parts[part])
+            cells = {cell.get('r'): cell for cell in sheet.iter(f'{MAIN_NS}c')}
+            for address, value in values.items():
+                # WPS edits the linked Boolean slot. The visible formula stays intact.
+                cell = cells[controls[number].get(address, address) if isinstance(value, bool) else address]
+                cell[:] = []
+                if isinstance(value, str):
+                    cell.set('t', 'inlineStr')
+                    block = ElementTree.SubElement(cell, f'{MAIN_NS}is')
+                    ElementTree.SubElement(block, f'{MAIN_NS}t').text = value
+                elif value is not None:
+                    cell.set('t', 'b' if isinstance(value, bool) else 'n')
+                    ElementTree.SubElement(cell, f'{MAIN_NS}v').text = str(int(value) if isinstance(value, bool) else value)
+                else:
+                    cell.attrib.pop('t', None)
+            parts[part] = ElementTree.tostring(sheet, encoding='utf-8')
+        for address, value in (notes or {}).items():
+            part = 'xl/comments1.xml'
+            doc = ElementTree.fromstring(parts[part])
+            comment = doc.find(f'.//{MAIN_NS}comment[@ref="{address}"]')
+            comment.find(f'.//{MAIN_NS}t').text = value
+            parts[part] = ElementTree.tostring(doc, encoding='utf-8')
+        with ZipFile(path, 'w') as archive:
+            for name, data in parts.items():
+                archive.writestr(name, data)
+
+    def test_checkbox_and_remark_edits_survive_rerun_by_source_and_order_identity(self):
+        files = {'a.png': b'two cards', 'b.png': b'two cards', 'a-替票.pdf': b'original a',
+                 'b.pdf': b'original b', 'changed.pdf': b'old original'}
+        kinds = {name: 'invoice' if name.endswith('.pdf') else 'screenshot' for name in files}
+        cards = [{'amount': '12', 'boundary': '10-50'}, {'amount': None, 'boundary': '60-100', 'reason': '待复核'}]
+        parsed = {name: ({'items': ['示例'], 'amount': '20', 'number': str(index)}
+                         if kinds[name] == 'invoice' else {'platform': '演示', 'orders': cards})
+                  for index, name in enumerate(files, 1)}
+        run, _, _ = self.prepare_mixed(files, kinds, parsed)
+        workbook = Path(preview(Namespace(run=run, parsed=run / 'parsed.json'))['workbook'])
+        self.edit_workbook(workbook, {
+            2: {'A2': False, 'H3': 15, 'J2': '待确认', 'J3': '无需替票', 'L2': '第一笔', 'L3': '第二笔', 'L4': '不同来源'},
+            3: {'A2': False, 'G2': False, 'G3': True, 'G4': True, 'I2': '保留发票备注', 'D3': '人工项目'},
+        }, {'H3': '同格 Note 独立于备注'})
+        previous = workbook.read_bytes()
+        finish(Namespace(run=run))
+        self.assertEqual(workbook.read_bytes(), previous)
+
+        files = {'0.pdf': b'new invoice', **files, 'changed.pdf': b'changed content'}
+        kinds['0.pdf'] = 'invoice'
+        parsed['0.pdf'] = {'number': '0000', 'items': ['新增'], 'amount': '1'}
+        parsed['a.png'] = {'platform': '演示', 'orders': list(reversed(cards))}
+        rerun, _, _ = self.prepare_mixed(files, kinds, parsed, 'rerun')
         preview(Namespace(run=rerun, parsed=rerun / 'parsed.json', previous_workbook=workbook))
-        final = finish(Namespace(run=rerun, decision='keep'))
+        final = finish(Namespace(run=rerun))
         self.assertEqual(verify(Namespace(run=rerun)), final)
-        rows = self.sheet_values(final['workbook'], 3)
-        self.assertEqual([rows[f'F{i}'] for i in range(2, 6)], ['1', '0', '1', '0'])
-        self.assertEqual([rows[f'Q{i}'] for i in range(2, 6)], ['1', '1', '0', '0'])
-        self.assertEqual(workbook.read_bytes(), saved)
+        image_rows = self.sheet_values(final['workbook'], 2)
+        self.assertEqual([image_rows[f'L{i}'] for i in (2, 3, 4)], ['第二笔', '第一笔', '不同来源'])
+        self.assertEqual([image_rows[f'J{i}'] for i in (2, 3, 4, 5)], ['无需替票', '待确认', '需要替票', '需要替票'])
+        self.assertEqual((image_rows['A2'], image_rows['A3'], image_rows['A4']), ('1', '0', '1'))
+        self.assertEqual((image_rows['H2'], image_rows['I2']), ('15', '人工已补齐'))
+        inv_rows = self.sheet_values(final['workbook'], 3)
+        self.assertEqual([inv_rows[f'A{i}'] for i in range(2, 6)], ['1', '0', '1', '1'])
+        self.assertEqual([inv_rows[f'G{i}'] for i in range(2, 6)], ['0', '0', '1', '0'])
+        self.assertEqual((inv_rows['I3'], inv_rows['D4']), ('保留发票备注', '人工项目'))
         with ZipFile(final['workbook']) as archive:
-            notes = ElementTree.fromstring(archive.read('xl/comments1.xml'))
+            comments = ElementTree.fromstring(archive.read('xl/comments1.xml'))
             notes = {cell.get('ref'): ''.join(text.text for text in cell.iter(f'{MAIN_NS}t'))
-                     for cell in notes.iter(f'{MAIN_NS}comment')}
-            self.assertEqual(notes['F3'], '确认以用户判断为准')
-            self.assertIn('已保留该选择', notes['F4'])
-            self.assertNotIn('F2', notes)
-            self.assertNotIn('F5', notes)
-            sheet = archive.read('xl/worksheets/sheet3.xml').decode()
-            self.assertIn('AND($A2&lt;&gt;"",$F2&lt;&gt;$Q2)', sheet)
+                     for cell in comments.iter(f'{MAIN_NS}comment')}
+            self.assertIn('同格 Note 独立于备注', notes['H2'])
+            self.assertIn('是否计入', notes['A3'])
+            self.assertIn('替票状态', notes['J3'])
+            self.assertNotEqual(notes['H2'], image_rows['L2'])
+        self.assertEqual(workbook.read_bytes(), previous)
 
-    def test_invoice_summary_includes_only_confirmed_representatives(self):
-        invoice_records = {
-            'a替票.pdf': ('0001', '10.50', '样例'),
-            'b-copy.pdf': ('0001', '10.50', '样例'),
-            'c-ordinary.pdf': ('0002', '20', '样例'),
-            'd-missing替票.pdf': ('0003', None, '样例'),
-            'e-conflict.pdf': ('0004', '200', '样例'),
-            'f-conflict替票.pdf': ('0004', '300', '其他样例'),
-            'g-no-number.pdf': (None, '500', '样例'),
+    def test_formula_totals_use_true_inclusion_and_both_invoice_categories(self):
+        files = {
+            'a.png': b'same screenshot', 'b.png': b'same screenshot',
+            'c.png': b'conflict screenshot', 'd.png': b'conflict screenshot',
+            'e.png': b'missing', 'f.png': b'placeholder', 'unknown.pdf': b'unclassified',
+            'a-替票.pdf': b'invoice a', 'b-copy.pdf': b'invoice b', 'c.pdf': b'invoice c',
+            'd.pdf': b'invoice d', 'e.pdf': b'invoice e', 'f.pdf': b'invoice f', 'g.pdf': b'invoice g',
         }
-        for label, with_images, with_invoices in [('invoices', False, True),
-                                                  ('images', True, False), ('both', True, True)]:
-            with self.subTest(label=label):
-                files, kinds, parsed = {}, {}, {}
-                if with_invoices:
-                    for name, (number, amount, item) in invoice_records.items():
-                        files[name] = name.encode()
-                        kinds[name] = 'invoice'
-                        parsed[name] = {'number': number, 'items': [item], 'amount': amount}
-                if with_images:
-                    files['orders.png'] = b'four order cards for formula verification'
-                    kinds['orders.png'] = 'screenshot'
-                    parsed['orders.png'] = {'platform': '样例', 'orders': [
-                        {'amount': str(amount)} for amount in (7, 8, 9, 10)]}
-                run, _, _ = self.prepare_mixed(files, kinds, parsed, label)
+        kinds = {name: ('unclassified' if name == 'unknown.pdf' else
+                        'screenshot' if name.endswith('.png') else 'invoice') for name in files}
+        parsed = {f'{name}.png': {'platform': '演示', 'orders': orders} for name, orders in [
+            ('a', [{'amount': '10'}, {'amount': '20'}]), ('b', [{'amount': '10'}, {'amount': '20'}]),
+            ('c', [{'amount': '31'}]), ('d', [{'amount': '32'}]), ('e', [{'amount': None}]), ('f', None),
+        ]}
+        for name, number, item, value in [
+            ('a-替票.pdf', '01', '示例', '10.50'), ('b-copy.pdf', '01', '示例', '10.50'),
+            ('c.pdf', '02', '甲机场 → 乙机场', '20'), ('d.pdf', '03', '示例', '200'),
+            ('e.pdf', '03', '冲突项目', '300'), ('f.pdf', '04', '缺失金额', None),
+            ('g.pdf', None, '缺失号码', '500'),
+        ]:
+            parsed[name] = {'number': number, 'items': [item], 'amount': value}
+        run, _, _ = self.prepare_mixed(files, kinds, parsed)
+        initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        workbook = Path(initial['workbook'])
+        totals = self.sheet_values(workbook, 1)
+        self.assertEqual([float(totals[f'C{i}']) for i in (10, 11, 12, 13, 16)], [123, 7, 0, 7, 0])
+        self.assertEqual([float(totals[f'C{i}']) for i in range(19, 26)], [7, 1041, 1, 10.5, 6, 1030.5, 1])
+        self.assertEqual([float(totals[f'C{i}']) for i in range(40, 46)], [2, 6, 2, 4, 2, 1])
+        self.assertEqual(float(totals[f'C{SUMMARY_TOTAL_ROW}']), 1041)
+        self.edit_workbook(workbook, {2: {'J2': '无需替票', 'A4': False, 'J6': '待确认', 'J7': '无需替票'},
+                                      3: {'A3': False, 'A5': False, 'E7': '金额待确认'}})
+        rerun, _, _ = self.prepare_mixed(files, kinds, parsed, 'totals')
+        result = preview(Namespace(run=rerun, parsed=rerun / 'parsed.json', previous_workbook=workbook))
+        result_path = result['workbook']
+        totals = self.sheet_values(result_path, 1)
+        expected = {10: 40, 11: 6, 12: 42, 13: 3, 14: 1, 15: 2, 16: 0,
+                    19: 5, 20: 830.5, 21: 1, 22: 10.5, 23: 4, 24: 820, 25: 1,
+                    28: 1, 29: 10, 30: 2, 31: 210.5, 34: 1, 35: 1, 36: 1,
+                    SUMMARY_TOTAL_ROW: 872.5}
+        for row, value in expected.items():
+            self.assertEqual(float(totals[f'C{row}']), value, f'C{row}')
+        with ZipFile(result_path) as archive:
+            xml = ElementTree.fromstring(archive.read('xl/worksheets/sheet1.xml'))
+            formulas = {cell.get('r'): cell.findtext(f'{MAIN_NS}f') for cell in xml.iter(f'{MAIN_NS}c')}
+            self.assertEqual(formulas[f'C{SUMMARY_TOTAL_ROW}'], 'C12+C20')
+            self.assertIn('ScreenshotRows[是否计入],TRUE', formulas['C12'])
+            self.assertIn('InvoiceRows[是否为替票],TRUE', formulas['C22'])
+            self.assertIn('InvoiceRows[是否为替票],FALSE', formulas['C24'])
+            self.assertIn('ScreenshotRows[是否计入],FALSE', formulas['C29'])
+            self.assertIn('InvoiceRows[是否计入],FALSE', formulas['C31'])
+
+    def test_rerun_uses_the_manually_corrected_invoice_number_for_detection(self):
+        files = {'a.pdf': b'synthetic invoice A', 'b.pdf': b'synthetic invoice B'}
+        kinds = dict.fromkeys(files, 'invoice')
+        parsed = {'a.pdf': {'number': '001', 'items': ['项目'], 'amount': '10'},
+                  'b.pdf': {'number': None, 'items': ['项目'], 'amount': '12'}}
+        run, _, _ = self.prepare_mixed(files, kinds, parsed)
+        previous = Path(preview(Namespace(run=run, parsed=run / 'parsed.json'))['workbook'])
+        self.assertEqual(self.sheet_values(previous, 3)['H3'], '待判断')
+        self.edit_workbook(previous, {3: {'C3': '001', 'E3': 10}})
+        rerun, _, _ = self.prepare_mixed(files, kinds, parsed, 'invoice-number')
+        result = preview(Namespace(run=rerun, parsed=rerun / 'parsed.json', previous_workbook=previous))
+        group, = result['duplicate_groups']
+        self.assertEqual(group['conflict_reasons'], [])
+        rows = self.sheet_values(result['workbook'], 3)
+        self.assertEqual([rows[cell] for cell in ('C3', 'E3', 'F3', 'H2', 'H3')],
+                         ['001', '10', '正常', '重复组 DUP-001', '重复组 DUP-001'])
+
+    def test_verify_rejects_boolean_cells_when_form_control_is_mislinked(self):
+        run, _, _ = self.prepare_mixed({'a.pdf': b'synthetic invoice'}, {'a.pdf': 'invoice'},
+            {'a.pdf': {'number': '001', 'items': ['项目'], 'amount': '10'}})
+        workbook = Path(preview(Namespace(run=run, parsed=run / 'parsed.json'))['workbook'])
+        with ZipFile(BytesIO(workbook.read_bytes())) as original, ZipFile(workbook, 'w') as edited:
+            for name in original.namelist():
+                data = original.read(name)
+                if name.endswith('.vml'):
+                    data = re.sub(rb'<x:FmlaLink>\$([A-Z]+)\$2</x:FmlaLink>',
+                                  rb'<x:FmlaLink>$\1$3</x:FmlaLink>', data, count=1)
+                edited.writestr(name, data)
+        self.assertEqual(self.sheet_values(workbook, 3)['A2'], '1')
+        with self.assertRaisesRegex(ValueError, '表单复选框'):
+            verify(Namespace(run=run))
+
+    def make_legacy_workbook(self, path, state, version, old_status=None):
+        # Form the pre-upgrade schema independently of the current generator.
+        with xlsxwriter.Workbook(path) as book:
+            fs = formats(book)
+            summary = book.add_worksheet('统计总览')
+            screen = book.add_worksheet('截图订单明细')
+            invoice = book.add_worksheet('标准发票明细')
+            invoice_layout = version == 5
+            rows = ([*range(10, 17), *range(19, 26), *range(28, 48), 50] if invoice_layout else
+                    [10, 11, 12, 15, 16, 17, 18, *range(21, 41 if version >= 2 else 36)])
+            for row in rows:
+                summary.write_formula(row - 1, 2, '=C12+C20' if row == 50 else '=0')
+            if invoice_layout:
+                summary.write('B50', '全部金额')
+            if version >= 2:
+                counts = file_counts(state['files'])
+                for row, (key, label) in enumerate(FILE_METRICS, 43 if invoice_layout else 36):
+                    summary.write(row - 1, 1, label)
+                    summary.write_formula(row - 1, 2, '=0', None, counts[key])
+            for ws, kind, headers, visible, table in [
+                (screen, 'screenshot', screenshot_headers(version), 14 if version >= 3 else 12, 'ScreenshotRows'),
+                (invoice, 'invoice', invoice_headers(version), 11 if invoice_layout else 9, 'InvoiceRows'),
+            ]:
+                files = [entry for entry in state['files'] if entry.get('kind') == kind]
+                detail_sheet(ws, headers, [20] * visible, files, table, 2, fs, {}, {})
+                cols = {name: index for index, name in enumerate(headers)}
+                ws.conditional_format('A2:A20', {'type': 'formula', 'criteria': '=FALSE', 'format': fs['edit']})
+                if kind == 'screenshot':
+                    col = cols['替票状态']
+                    ws.data_validation(1, col, 20, col, {'validate': 'list', 'source': ['需要替票', '待确认', '无需替票']})
+                for row, entry in enumerate(files, 1):
+                    if kind == 'screenshot':
+                        order = entry['orders'][0]
+                        data = {'记录编号': entry['id'].replace('SRC-', 'IMG-') + '-01',
+                                '订单拆分状态': '正常', '统计计入': '是', '店铺名称': order.get('merchant'),
+                                '替票状态': old_status,
+                                '实际支付金额': float(order['amount']) if order['amount'] is not None else None,
+                                '初始金额': float(order['amount']) if order['amount'] is not None else None}
+                    else:
+                        data = {'记录编号': entry['id'].replace('SRC-', 'INV-'), '发票号码': entry['number'],
+                                '项目名称': entry['items'][0], '初始项目': entry['items'][0],
+                                '初始号码': entry['number'], '价税合计（小写）': 5, '初始合计': 5}
+                    for name, value in data.items():
+                        if name in cols:
+                            ws.write(row, cols[name], value, fs['detail_text'])
+                    if kind == 'invoice' and invoice_layout:
+                        ws.insert_checkbox(row, cols['是否为替票'], not row % 3)
+                        ws.write_boolean(row, cols['初始是否为替票'], False)
+                        ws.write(row, cols['来源匹配键'], source_key(entry))
+                        ws.write_formula(row, cols['统计计入'], '="待核实"', None, ('是', '否', '待核实')[(row - 1) % 3])
+                        ws.write_comment(row, cols['是否为替票'], '旧版替票说明')
+                    link(ws, row, cols['源文件'], entry, fs)
+            if version >= 2:
+                ws = book.add_worksheet('待分类文件')
+                unclassified_sheet(ws, [entry for entry in state['files'] if entry.get('kind') == 'unclassified'], fs)
+
+    def test_old_preview_can_still_be_finalized_without_rewriting(self):
+        for version in (1, 2, 3):
+            with self.subTest(version=version):
+                run, _, _ = self.prepare_mixed({'one.png': b'old screenshot'}, {'one.png': 'screenshot'},
+                    {'one.png': {'platform': '演示', 'orders': [{'amount': '5', 'merchant': '示例服务'}]}},
+                    f'legacy-{version}')
                 initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
-                values = self.sheet_values(initial['workbook'], 1)
-                expected = (3, 30.50, 2, 10.50, 1, 20, 1) if with_invoices else (0,) * 7
-                self.assertEqual(initial['unique_invoice_numbers'], expected[0])
-                self.assertEqual(tuple(float(values[f'C{i}']) for i in range(19, 26)), expected)
-                self.assertEqual(float(values['C50']), expected[1])
-                self.assertEqual(float(values['C20']), float(values['C22']) + float(values['C24']))
-                if with_invoices:
-                    rows = self.sheet_values(initial['workbook'], 3)
-                    self.assertEqual([rows[f'J{i}'] for i in range(2, 9)],
-                                     ['是', '否', '是', '是', '待核实', '待核实', '待核实'])
-                final = finish(Namespace(run=run, decision='deduplicate'))
+                workbook = Path(initial['workbook'])
+                state = read_json(run / 'result.json')
+                state['layout_version'] = version
+                self.make_legacy_workbook(workbook, state, version)
+                save_json(run / 'result.json', state)
+                original = workbook.read_bytes()
+                self.assertEqual(verify(Namespace(run=run)), initial)
+                final = finish(Namespace(run=run))
                 self.assertEqual(verify(Namespace(run=run)), final)
-                final_values = self.sheet_values(final['workbook'], 1)
-                self.assertEqual(tuple(float(final_values[f'C{i}']) for i in range(19, 26)), expected)
-                with ZipFile(final['workbook']) as archive:
-                    xml = ElementTree.fromstring(archive.read('xl/worksheets/sheet1.xml'))
-                    formulas = {cell.get('r'): cell.findtext(f'{MAIN_NS}f') for cell in xml.iter(f'{MAIN_NS}c')}
-                    self.assertEqual(formulas['C50'], 'C12+C20')
-                    self.assertIn('ScreenshotRows[统计计入],"是",ScreenshotRows[替票状态],"无需替票"', formulas['C12'])
-                    self.assertIn('InvoiceRows[统计计入],"是",InvoiceRows[是否为替票],TRUE', formulas['C22'])
-                    self.assertIn('InvoiceRows[统计计入],"是",InvoiceRows[是否为替票],FALSE', formulas['C24'])
-                    self.assertIn('fullCalcOnLoad="1"', archive.read('xl/workbook.xml').decode())
+                self.assertEqual(workbook.read_bytes(), original)
 
-    def test_previous_three_sheet_preview_can_still_be_finalized(self):
-        run, _, _ = self.prepare_mixed(
-            {'old.pdf': b'synthetic'}, {'old.pdf': 'unclassified'}, {})
+    def test_legacy_inclusion_is_ignored_and_manual_fields_are_migrated(self):
+        files = dict.fromkeys(('a.pdf', 'b.pdf', 'c.pdf', 's.png'), b'synthetic')
+        kinds = {name: 'screenshot' if name.endswith('.png') else 'invoice' for name in files}
+        parsed = {name: {'number': name[0], 'items': ['旧项目'], 'amount': '5'}
+                  for name in files if name.endswith('.pdf')}
+        parsed['s.png'] = {'platform': '演示', 'orders': [{'amount': '2'}]}
+        run, _, _ = self.prepare_mixed(files, kinds, parsed)
         initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
-        workbook = Path(initial['workbook'])
+        old = Path(initial['workbook'])
         state = read_json(run / 'result.json')
-        entry = state['files'][0]
-        (workbook.parent / entry.pop('evidence')).unlink()
-        write_workbook(workbook, {**state, 'layout_version': 1})
-        state.pop('layout_version')
-        state['workbook_sha256'] = digest(workbook)
-        save_json(run / 'result.json', state)
-        final = finish(Namespace(run=run, decision='keep'))
-        self.assertEqual(verify(Namespace(run=run)), final)
+        for state_name in (None, '无需替票'):
+            with self.subTest(state=state_name):
+                self.make_legacy_workbook(old, state, 5, state_name)
+                rerun, _, _ = self.prepare_mixed(files, kinds, parsed, f'upgrade-{state_name}')
+                result = preview(Namespace(run=rerun, parsed=rerun / 'parsed.json', previous_workbook=old))
+                rows = self.sheet_values(result['workbook'], 3)
+                self.assertEqual([rows[f'A{i}'] for i in range(2, 5)], ['1', '1', '1'])
+                self.assertEqual([rows[f'G{i}'] for i in range(2, 5)], ['0', '0', '1'])
+                self.assertEqual([rows[f'I{i}'] for i in range(2, 5)], [None, None, None])
+                self.assertEqual(self.sheet_values(result['workbook'], 2)['J2'], state_name or '需要替票')
+                with ZipFile(result['workbook']) as archive:
+                    self.assertTrue(any('旧版替票说明'.encode() in archive.read(name)
+                                        for name in archive.namelist() if name.startswith('xl/comments')))
+
+    def test_detail_shape_colors_and_form_controls(self):
+        run, _, _ = self.prepare_mixed({'a.png': b'two', 'a.pdf': b'invoice'},
+            {'a.png': 'screenshot', 'a.pdf': 'invoice'},
+            {'a.png': {'platform': '演示', 'orders': [{'amount': '1'}, {'amount': '2'}]},
+             'a.pdf': {'number': '001', 'items': ['项目'], 'amount': '5'}})
+        initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
+        workbook = initial['workbook']
+        rows = self.sheet_values(workbook, 2)
+        self.assertEqual([rows[col + '1'] for col in 'ABCDEFGHIJKLM'],
+                         ['是否计入', '店铺名称', '商品名称', '记录编号', '来源文件编号', '平台名称', '订单拆分状态',
+                          '实际支付金额', '金额识别状态', '替票状态', '重复标识', '备注', '源文件'])
+        self.assertEqual((rows['J2'], rows['J3']), ('需要替票', '需要替票'))
+        self.assertEqual((rows['L2'], rows['L3']), (None, None))
         with ZipFile(workbook) as archive:
-            self.assertNotIn('xl/worksheets/sheet4.xml', archive.namelist())
+            styles = ElementTree.fromstring(archive.read('xl/styles.xml'))
+            dxfs = styles.find(f'{MAIN_NS}dxfs')
+            for number, visible in [(2, 13), (3, 10)]:
+                doc = ElementTree.fromstring(archive.read(f'xl/worksheets/sheet{number}.xml'))
+                pane = doc.find(f'.//{MAIN_NS}pane')
+                self.assertEqual((pane.get('xSplit'), pane.get('ySplit')), ('1', '1'))
+                self.assertEqual(doc.find(f'.//{MAIN_NS}col[@hidden="1"]').get('min'), str(visible + 1))
+                checkbox = doc.find(f'.//{MAIN_NS}c[@r="A2"]')
+                self.assertEqual(checkbox.get('t'), 'b')
+                controls = self.form_controls(archive, number)
+                self.assertEqual(set(controls), {'A2', 'A3'} if number == 2 else {'A2', 'G2'})
+                self.assertNotEqual(controls['A2'], 'A2')
+                linked = doc.find(f'.//{MAIN_NS}c[@r="{controls["A2"]}"]')
+                self.assertEqual(linked.get('t'), 'b')
+                self.assertIsNone(linked.find(f'{MAIN_NS}f'))
+                rules = list(doc.iter(f'{MAIN_NS}cfRule'))
+                grays = [rule for rule in rules if '$A2=FALSE' in rule.findtext(f'{MAIN_NS}formula')]
+                for gray in grays:
+                    self.assertEqual(dxfs[int(gray.get('dxfId'))].find(f'.//{MAIN_NS}bgColor').get('rgb'), 'FFEEF0F2')
+                if number == 2:
+                    yellow = next(rule for rule in rules if 'EXACT($J2,$S2)' in rule.findtext(f'{MAIN_NS}formula'))
+                    for state, color in [('需要替票', 'FFFCE4D6'), ('待确认', 'FFDDEBF7'), ('无需替票', 'FFE2F0D9')]:
+                        rule = next(rule for rule in rules if rule.findtext(f'{MAIN_NS}formula') == f'$J2="{state}"')
+                        self.assertEqual(dxfs[int(rule.get('dxfId'))].find(f'.//{MAIN_NS}bgColor').get('rgb'), color)
+                        self.assertLess(int(yellow.get('priority')), int(rule.get('priority')))
+                        self.assertLess(int(rule.get('priority')), min(int(gray.get('priority')) for gray in grays))
+                        self.assertEqual(rule.get('stopIfTrue'), '1')
 
-    def test_previous_four_sheet_preview_can_still_be_finalized(self):
-        run, _, _ = self.prepare_mixed(
-            {'one.png': b'old screenshot'}, {'one.png': 'screenshot'},
-            {'one.png': {'platform': '演示平台', 'orders': [{'amount': '5.00'}]}},
-        )
-        initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
-        workbook = Path(initial['workbook'])
-        state = read_json(run / 'result.json')
-        state['layout_version'] = 2
-        order = state['files'][0]['orders'][0]
-        order.pop('merchant')
-        order.pop('products')
-        write_workbook(workbook, state)
-        state['workbook_sha256'] = digest(workbook)
-        save_json(run / 'result.json', state)
-        self.assertEqual(verify(Namespace(run=run)), initial)
-        final = finish(Namespace(run=run, decision='keep'))
-        self.assertEqual(verify(Namespace(run=run)), final)
-        self.assertEqual(self.sheet_values(workbook, 2)['M1'], '初始平台')
-        with ZipFile(workbook) as archive:
-            self.assertIn('xl/worksheets/sheet4.xml', archive.namelist())
-
-    def test_service_title_and_appended_name_layout(self):
-        run, _, _ = self.prepare_mixed(
-            {'service.png': b'order card with service heading only'}, {'service.png': 'screenshot'},
-            {'service.png': {'platform': '演示平台', 'orders': [
-                {'amount': None, 'merchant': '示例跑腿服务', 'products': None}]}},
-        )
-        initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
-        workbook = Path(initial['workbook'])
-        current_rows = self.sheet_values(workbook, 2)
-        self.assertEqual((current_rows['A2'], current_rows.get('B2')), ('示例跑腿服务', None))
-        self.assertEqual(current_rows['H2'], '待人工核实')
-        state = read_json(run / 'result.json')
-        state['layout_version'] = 3
-        write_workbook(workbook, state)
-        state['workbook_sha256'] = digest(workbook)
-        save_json(run / 'result.json', state)
-        final = finish(Namespace(run=run, decision='keep'))
-        self.assertEqual(verify(Namespace(run=run)), final)
-        previous_rows = self.sheet_values(workbook, 2)
-        self.assertEqual((previous_rows['M2'], previous_rows.get('N2')), ('示例跑腿服务', None))
+    def test_finish_rejects_obsolete_decision_argument(self):
+        result = subprocess.run([sys.executable, '-B', str(SCRIPTS / 'invoice.py'), 'finish', '--run',
+                                 str(self.root), '--decision', 'deduplicate'], capture_output=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b'unrecognized arguments', result.stderr)
 
 
 if __name__ == '__main__':
