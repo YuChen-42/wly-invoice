@@ -1,4 +1,4 @@
-# Required for the workbook workflow and native Excel cell checkboxes.
+# Required for the workbook workflow and XLSX form controls.
 XlsxWriter>=3.2.2,<4
 # Optional when the agent selects pypdf for PDF text extraction.
 pypdf>=6,<7
