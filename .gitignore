@@ -1,6 +1,7 @@
 .state/
 output/
 example_data/
+/test_data/
 .venv/
 __pycache__/
 assets/platform-samples/
