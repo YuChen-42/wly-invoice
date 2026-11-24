@@ -1,5 +1,7 @@
 from collections import Counter
 from datetime import datetime
+from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from xlsxwriter.utility import xl_col_to_name
 
@@ -13,9 +15,13 @@ SCREEN_ORDER_NAMES = ('店铺名称', '商品名称')
 INVOICE = ('记录编号', '发票号码', '项目名称', '价税合计（小写）', '解析状态',
            '是否重复', '重复组编号', '重复处理结果', '源文件', '初始号码',
            '初始项目', '初始合计', '号码计数', '归档时重复组', '发票号码键')
+INVOICE_CHECKBOX = '是否为替票'
+INVOICE_BASELINE = '初始是否为替票'
+INVOICE_SOURCE = '来源匹配键'
+INVOICE_SUMMARY_LAYOUT = 5
 UNCLASSIFIED = ('来源文件编号', '原始文件名', '文件格式', '文件大小', '分类状态', '异常原因', '源文件')
 SHEET_NAMES = ('统计总览', '截图订单明细', '标准发票明细', '待分类文件')
-LAYOUT_VERSION = 4
+LAYOUT_VERSION = INVOICE_SUMMARY_LAYOUT
 FILE_METRICS = (
     ('unclassified_files', '待分类文件数量'),
     ('parse_failed_screenshots', '解析失败截图数量'),
@@ -47,12 +53,14 @@ def formats(book):
     column_formats = {
         'text': {'num_format': '@'},
         'money': {'num_format': MONEY, 'align': 'right'},
+        'checkbox': {'align': 'center'},
         'items': {'num_format': '@', 'text_wrap': True, 'valign': 'top'},
         'bytes': {'num_format': '#,##0', 'align': 'right'},
     }
     return {
         **{kind: make(**options) for kind, options in column_formats.items()},
         **{f'detail_{kind}': detail(**options) for kind, options in column_formats.items()},
+        'cell_checkbox': detail(**column_formats['checkbox']),
         'url': detail(font_color='#0563C1', underline=1),
         'detail_issue': detail(font_color='#9A3426', bg_color=RED),
         # Conditional formats supply colors while the base cell format supplies the borders.
@@ -113,6 +121,31 @@ def screenshot_order_names(order):
 
 def invoice_id(entry):
     return entry['id'].replace('SRC-', 'INV-')
+
+
+def invoice_headers(layout_version):
+    if layout_version < INVOICE_SUMMARY_LAYOUT:
+        return INVOICE
+    return (*INVOICE[:5], INVOICE_CHECKBOX, *INVOICE[5:8], '统计计入', *INVOICE[8:12],
+            '归档时重复组', '发票号码键', INVOICE_BASELINE, INVOICE_SOURCE, '统计顺序')
+
+
+def invoice_source_key(entry):
+    if fingerprint := entry.get('original_sha256'):
+        return sha256(f'{fingerprint}:{entry["path"]}'.encode('utf-8')).hexdigest()
+    return None
+
+
+def invoice_replacement(entry):
+    default = '替票' in PurePosixPath(entry['path']).name
+    edit = entry.get('replacement_edit', {})
+    return default, edit.get('value', default), edit.get('note')
+
+
+def invoice_inclusion(entry, groups):
+    if not entry['number'] or repeat_state(entry, groups) == '冲突待核实':
+        return '待核实'
+    return '是' if entry.get('representative', True) else '否'
 
 
 def repeat_state(entry, result):
@@ -291,7 +324,14 @@ def screenshot_sheet(ws, files, groups, fs, layout_version):
     return rows
 
 
-def invoice_sheet(ws, files, groups, fs):
+def invoice_sheet(ws, files, groups, fs, layout_version):
+    headers = invoice_headers(layout_version)
+    current = layout_version >= INVOICE_SUMMARY_LAYOUT
+    cols = {name: index for index, name in enumerate(headers)}
+
+    def ref(name):
+        return f'${xl_col_to_name(cols[name])}2'
+
     # A text prefix preserves leading zeros when Excel compares keys with COUNTIF.
     key = '[@[发票号码键]]'
     keys = 'InvoiceRows[发票号码键]'
@@ -299,30 +339,52 @@ def invoice_sheet(ws, files, groups, fs):
     duplicate = (f'OR(COUNTIF({keys},{criterion})>1,AND([@[重复处理结果]]="保留代表（已去重）",'
                  'EXACT([@[发票号码]],[@[初始号码]])))')
     formulas = {
-        4: '=IF([@[记录编号]]="","",IF(OR([@[发票号码]]="",[@[项目名称]]="",'
+        '解析状态': '=IF([@[记录编号]]="","",IF(OR([@[发票号码]]="",[@[项目名称]]="",'
            'NOT(ISNUMBER([@[价税合计（小写）]]))),"待人工核实","正常"))',
-        5: f'=IF([@[记录编号]]="","",IF({key}="","待判断",IF({duplicate},"是","否")))',
-        6: f'=IF(EXACT([@[发票号码]],[@[初始号码]]),IF([@[归档时重复组]]="","",[@[归档时重复组]]),'
+        '是否重复': f'=IF([@[记录编号]]="","",IF({key}="","待判断",IF({duplicate},"是","否")))',
+        '重复组编号': f'=IF(EXACT([@[发票号码]],[@[初始号码]]),IF([@[归档时重复组]]="","",[@[归档时重复组]]),'
            f'IF([@[是否重复]]="是","待重新核实",""))',
-        12: f'=IF({key}="",0,--(MATCH({criterion},{keys},0)=ROW()-ROW(InvoiceRows[[#Headers],[发票号码键]])))',
-        14: '=IF(OR([@[记录编号]]="",[@[发票号码]]=""),"","N"&[@[发票号码]])',
+        '发票号码键': '=IF(OR([@[记录编号]]="",[@[发票号码]]=""),"","N"&[@[发票号码]])',
     }
+    widths = (17, 26, 45, 22, 17, 12, 17, 22, 48)
     cell_styles = {2: 'items', 3: 'money'}
-    detail_sheet(ws, INVOICE, (17, 26, 45, 22, 17, 12, 17, 22, 48),
-                 files, 'InvoiceRows', 2, fs, formulas, cell_styles)
+    if current:
+        formulas['统计计入'] = (
+            f'=IF([@[记录编号]]="","",IF(OR({key}="",'
+            f'COUNTIFS({keys},{criterion},InvoiceRows[重复处理结果],"冲突待核实")>0),"待核实",'
+            f'IF(COUNTIFS({keys},{criterion},InvoiceRows[统计顺序],"<"&[@[统计顺序]])=0,"是","否")))'
+        )
+        widths = (*widths[:5], 15, *widths[5:8], 12, widths[8])
+        cell_styles[cols[INVOICE_CHECKBOX]] = 'checkbox'
+    else:
+        formulas['号码计数'] = (
+            f'=IF({key}="",0,--(MATCH({criterion},{keys},0)=ROW()-ROW(InvoiceRows[[#Headers],[发票号码键]])))'
+        )
+    formulas = {cols[name]: formula for name, formula in formulas.items()}
+    detail_sheet(ws, headers, widths, files, 'InvoiceRows', 2, fs, formulas, cell_styles)
     width = max(1, min(len(files) + 1000, 1048575))
-    for col, condition in [
-        (1, '=AND($A2<>"",NOT(EXACT($B2,$J2)))'),
-        (2, '=AND($A2<>"",NOT(EXACT($C2,$K2)))'),
-        (3, '=AND($A2<>"",OR(ISNUMBER($D2)<>ISNUMBER($L2),$D2<>$L2))'),
-    ]:
-        ws.conditional_format(1, col, width, col, {'type': 'formula', 'criteria': condition,
-                              'format': fs['edit']})
-    ws.conditional_format(1, 5, width, 7, {
-        'type': 'formula', 'criteria': '=$H2="冲突待核实"', 'format': fs['issue'], 'stop_if_true': True,
+    record = ref('记录编号')
+    paid, initial_paid = ref('价税合计（小写）'), ref('初始合计')
+    conditions = [
+        ('发票号码', f'NOT(EXACT({ref("发票号码")},{ref("初始号码")}))'),
+        ('项目名称', f'NOT(EXACT({ref("项目名称")},{ref("初始项目")}))'),
+        ('价税合计（小写）', f'OR(ISNUMBER({paid})<>ISNUMBER({initial_paid}),{paid}<>{initial_paid})'),
+    ]
+    if current:
+        conditions.append((INVOICE_CHECKBOX, f'{ref(INVOICE_CHECKBOX)}<>{ref(INVOICE_BASELINE)}'))
+    for name, condition in conditions:
+        col = cols[name]
+        ws.conditional_format(1, col, width, col, {
+            'type': 'formula', 'criteria': f'=AND({record}<>"",{condition})', 'format': fs['edit'],
+        })
+    first_duplicate = cols['是否重复']
+    last_duplicate = cols['重复处理结果']
+    ws.conditional_format(1, first_duplicate, width, last_duplicate, {
+        'type': 'formula', 'criteria': f'={ref("重复处理结果")}="冲突待核实"',
+        'format': fs['issue'], 'stop_if_true': True,
     })
-    ws.conditional_format(1, 5, width, 7, {
-        'type': 'formula', 'criteria': '=$F2="是"', 'format': fs['duplicate'],
+    ws.conditional_format(1, first_duplicate, width, last_duplicate, {
+        'type': 'formula', 'criteria': f'={ref("是否重复")}="是"', 'format': fs['duplicate'],
     })
     ws.conditional_format(1, 4, width, 4, {
         'type': 'formula', 'criteria': '=$E2="待人工核实"', 'format': fs['review'],
@@ -336,23 +398,45 @@ def invoice_sheet(ws, files, groups, fs):
         value = number(entry['amount'])
         group = entry.get('group')
         status = repeat_state(entry, groups)
-        data = (identifier, invoice_number, items, value, None, None, None, status,
-                None, invoice_number, items, value, None, group, None)
-        caches = {4: '正常' if None not in (invoice_number, items, value) else '待人工核实',
-                  5: ('待判断' if not invoice_number else
-                      '是' if frequencies[invoice_number] > 1 or status == '保留代表（已去重）' else '否'),
-                  6: group or '', 12: int(invoice_number is not None and invoice_number not in seen),
-                  14: f'N{invoice_number}' if invoice_number else ''}
-        seen.add(invoice_number)
-        write_row(ws, row, data, formulas, caches, cell_styles, fs)
+        data = {'记录编号': identifier, '发票号码': invoice_number, '项目名称': items,
+                '价税合计（小写）': value, '重复处理结果': status,
+                '初始号码': invoice_number, '初始项目': items, '初始合计': value, '归档时重复组': group}
+        caches = {
+            '解析状态': '正常' if None not in (invoice_number, items, value) else '待人工核实',
+            '是否重复': ('待判断' if not invoice_number else
+                       '是' if frequencies[invoice_number] > 1 or status == '保留代表（已去重）' else '否'),
+            '重复组编号': group or '', '发票号码键': f'N{invoice_number}' if invoice_number else '',
+        }
+        if current:
+            default, checked, edit_note = invoice_replacement(entry)
+            # Preserve the archival representative, even if an earlier source lacked evidence.
+            priority = int(entry['id'].split('-')[-1])
+            if not entry.get('representative'):
+                priority += 1048576
+            data.update({INVOICE_BASELINE: default, INVOICE_SOURCE: invoice_source_key(entry),
+                         '统计顺序': priority})
+            caches['统计计入'] = invoice_inclusion(entry, groups)
+        else:
+            caches['号码计数'] = int(invoice_number is not None and invoice_number not in seen)
+            seen.add(invoice_number)
+        write_row(ws, row, [data.get(name) for name in headers], formulas,
+                  {cols[name]: value for name, value in caches.items()}, cell_styles, fs)
+        if current:
+            checkbox = cols[INVOICE_CHECKBOX]
+            ws.insert_checkbox(row, checkbox, checked, fs['cell_checkbox'])
+            if checked != default and not edit_note:
+                edit_note = '用户修改了是否为替票，已保留该选择。'
+            if edit_note:
+                ws.write_comment(row, checkbox, edit_note, {'author': '发票整理'})
         if items:
             lines = sum(max(1, (len(item) + 19) // 20) for item in entry['items'])
             ws.set_row(row, min(390, max(26, 17 * lines + 4)))
-        link(ws, row, 8, entry, fs)
-        note(ws, row, 7 if status == '冲突待核实' else 8, source_notes(entry))
+        link(ws, row, cols['源文件'], entry, fs)
+        note_col = '重复处理结果' if status == '冲突待核实' else '源文件'
+        note(ws, row, cols[note_col], source_notes(entry))
     if not files:
-        write_row(ws, 1, [None] * len(INVOICE), formulas,
-                  {4: '', 5: '', 6: '', 12: 0, 14: ''}, cell_styles, fs)
+        write_row(ws, 1, [None] * len(headers), formulas,
+                  {col: 0 if headers[col] == '号码计数' else '' for col in formulas}, cell_styles, fs)
 
 
 def unclassified_sheet(ws, files, fs):
@@ -370,6 +454,29 @@ def unclassified_sheet(ws, files, fs):
         link(ws, row, 6, entry, fs)
     if not files:
         write_row(ws, 1, [None] * len(UNCLASSIFIED), {}, {}, styles, fs)
+
+
+def invoice_summary(ws, invoices, groups, metric):
+    included = [entry for entry in invoices if invoice_inclusion(entry, groups) == '是']
+    totals = []
+    eligible = 'InvoiceRows[统计计入],"是"'
+    paid = 'InvoiceRows[价税合计（小写）]'
+    metric(19, '发票总数量', f'=COUNTIFS({eligible})', len(included))
+    for row, checked, label in [(21, True, '替票发票'), (23, False, '非替票发票')]:
+        entries = [entry for entry in included if invoice_replacement(entry)[1] is checked]
+        criteria = f'{eligible},InvoiceRows[{INVOICE_CHECKBOX}],{str(checked).upper()}'
+        total = sum(Decimal(entry['amount']) for entry in entries if entry['amount'] is not None)
+        totals.append(total)
+        metric(row, f'{label}数量', f'=COUNTIFS({criteria})', len(entries))
+        metric(row + 1, f'{label}金额', f'=SUMIFS({paid},{criteria})', float(total), 'metric')
+        ws.set_row(row, 32)
+    total = float(sum(totals))
+    ws.set_row(19, 32)
+    metric(20, '发票总金额', '=SUM(C22,C24)', total, 'metric')
+    metric(25, '发票金额待补齐数量',
+           f'=SUMPRODUCT(--(InvoiceRows[统计计入]="是"),--(ISNUMBER({paid})=FALSE))',
+           sum(entry['amount'] is None for entry in included))
+    return total
 
 
 def summary_sheet(ws, result, screenshots, orders, invoices, fs):
@@ -402,7 +509,10 @@ def summary_sheet(ws, result, screenshots, orders, invoices, fs):
     def section(row, label):
         ws.merge_range(row - 1, 1, row - 1, 2, label, fs['section'])
 
+    metric_offset = 0
+
     def metric(row, label, formula, value, fmt='count'):
+        row += metric_offset
         ws.write_string(row - 1, 1, label, fs['metric_label'])
         ws.write_formula(row - 1, 2, formula, fs[fmt], value)
 
@@ -416,18 +526,29 @@ def summary_sheet(ws, result, screenshots, orders, invoices, fs):
     missing = sum(order['amount'] is None for order in included)
     eligible = 'ScreenshotRows[统计计入],"是"'
     states = 'ScreenshotRows[替票状态]'
-    section(9, '核心指标')
+    current = result.get('layout_version', LAYOUT_VERSION) >= INVOICE_SUMMARY_LAYOUT
+    section(9, '图片订单统计' if current else '核心指标')
     ws.set_row(9, 32)
-    metric(10, '已识别的需要替票金额',
+    metric(10, '需要替票金额' if current else '已识别的需要替票金额',
            f'=SUMIFS(ScreenshotRows[实际支付金额],{eligible},{states},"需要替票")', 0, 'metric')
-    metric(11, '截图订单记录数（统计口径）', f'=COUNTIFS({eligible})', len(included))
-    metric(12, '标准发票唯一号码数', '=SUM(InvoiceRows[号码计数])',
-           len({entry['number'] for entry in invoices if entry['number']}))
-    section(14, '替票状态分布')
-    for row, state in enumerate((*STATES, ''), 15):
+    metric(11, '图片订单总数' if current else '截图订单记录数（统计口径）',
+           f'=COUNTIFS({eligible})', len(included))
+    if current:
+        metric(12, '无需替票金额',
+               f'=SUMIFS(ScreenshotRows[实际支付金额],{eligible},{states},"无需替票")', 0, 'metric')
+        ws.set_row(11, 32)
+    else:
+        metric(12, '标准发票唯一号码数', '=SUM(InvoiceRows[号码计数])',
+               len({entry['number'] for entry in invoices if entry['number']}))
+        section(14, '替票状态分布')
+    for row, state in enumerate((*STATES, ''), 13 if current else 15):
         metric(row, f'{state or "未选择"}数量', f'=COUNTIFS({eligible},{states},"{state}")',
                0 if state else len(included))
-    section(20, '数据质量与异常')
+    if current:
+        section(18, '标准发票统计')
+        total = invoice_summary(ws, invoices, {group['id']: group for group in groups}, metric)
+        metric_offset = 7
+    section(27 if current else 20, '数据质量与异常')
     metric(21, '金额待核实数量', f'=COUNTIFS({eligible},ScreenshotRows[金额识别状态],"待人工核实")', missing)
     metric(22, '需要替票但金额待补齐数量',
            f'=COUNTIFS({eligible},{states},"需要替票",ScreenshotRows[金额识别状态],"待人工核实")', 0)
@@ -467,12 +588,21 @@ def summary_sheet(ws, result, screenshots, orders, invoices, fs):
             column = xl_col_to_name(row - 36 + 8)
             metric(row, label, f'=SUM(${column}$1:${column}${last})', counts[key])
         hint_row += len(FILE_METRICS)
+    if current:
+        metric_offset = 0
+        section(49, '全部金额')
+        ws.set_row(49, 32)
+        metric(50, '全部金额', '=C12+C20', total, 'metric')
+        ws.merge_range('B51:C51', '图片无需替票金额 + 标准发票总金额', fs['subtitle'])
+        hint_row = 53
     ws.merge_range(f'B{hint_row}:C{hint_row}', '', fs['hint'])
     ws.set_row(hint_row - 1, 34)
     hint = '存在待选择、缺失金额、待拆分截图或冲突，已识别金额尚未完整。'
-    ready = '替票总金额随明细的状态与金额更新。'
-    ws.write_formula(f'B{hint_row}', f'=IF(OR(C18>0,C21>0,C23>0,C31>0),"{hint}","{ready}")',
+    ready = '总览金额随明细的状态与金额更新。'
+    checks = 'C16>0,C25>0,C28>0,C30>0,C38>0,C33>0' if current else 'C18>0,C21>0,C23>0,C31>0'
+    ws.write_formula(f'B{hint_row}', f'=IF(OR({checks}),"{hint}","{ready}")',
                      fs['hint'], hint if included or screenshots_conflict or conflict_count
+                     or (current and any(None in (entry['number'], entry['items'], entry['amount']) for entry in invoices))
                      or any(None in (entry['orders'] or [None]) for entry in screenshots) else ready)
     ws.merge_range(f'B{hint_row + 1}:C{hint_row + 1}', '人工修正后，用单元格“新建备注”补充说明。', fs['subtitle'])
     ws.set_portrait()
@@ -492,7 +622,7 @@ def write_workbook(path, result):
         fs = formats(book)
         summary, screenshots_sheet, invoices_sheet = (book.add_worksheet(name) for name in SHEET_NAMES[:3])
         orders = screenshot_sheet(screenshots_sheet, screenshots, groups, fs, layout_version)
-        invoice_sheet(invoices_sheet, invoices, groups, fs)
+        invoice_sheet(invoices_sheet, invoices, groups, fs, layout_version)
         if layout_version >= 2:
             unclassified_sheet(book.add_worksheet(SHEET_NAMES[3]), unclassified, fs)
         summary_sheet(summary, result, screenshots, orders, invoices, fs)

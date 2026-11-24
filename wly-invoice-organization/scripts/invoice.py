@@ -407,12 +407,15 @@ def duplicate_groups(files):
 
 
 def report(result):
-    from workbook import file_counts
+    from workbook import INVOICE_SUMMARY_LAYOUT, file_counts
 
     files = result['files']
     kept = [entry for entry in files if not entry.get('removed')]
     included = [order for entry in kept if entry.get('representative', True)
                 for order in (entry.get('orders') or []) if order is not None]
+    current = result.get('layout_version', 1) >= INVOICE_SUMMARY_LAYOUT
+    invoice_numbers = {entry['number'] for entry in kept if entry.get('number')
+                       and (not current or entry.get('representative', True))}
     return {
         'workbook': str(Path(result['output']) / WORKBOOK),
         'phase': result['phase'],
@@ -422,7 +425,7 @@ def report(result):
         'screenshot_rows': sum(row_count(entry) for entry in kept if entry.get('kind') == 'screenshot'),
         'counted_orders': len(included),
         'invoice_rows': sum(entry.get('kind') == 'invoice' for entry in kept),
-        'unique_invoice_numbers': len({entry['number'] for entry in kept if entry.get('number')}),
+        'unique_invoice_numbers': len(invoice_numbers),
         'amounts_to_review': sum(order['amount'] is None for order in included),
         'substitution_status_unselected': len(included),
         'duplicate_groups': result['groups'],
@@ -484,8 +487,104 @@ def relationship_part(archive, sheet, relationships, reference, kind):
         path.lstrip('/') if path.startswith('/') else normpath(join(dirname(sheet), path))))
 
 
+def shared_strings(archive):
+    if 'xl/sharedStrings.xml' not in archive.namelist():
+        return []
+    doc = ElementTree.fromstring(archive.read('xl/sharedStrings.xml'))
+    return [''.join(t.text or '' for t in item.iter(f'{MAIN_NS}t')) for item in doc]
+
+
+def sheet_relationships(archive, sheet):
+    rel_path = join(dirname(sheet), '_rels', sheet.rsplit('/', 1)[-1] + '.rels')
+    return {item.attrib['Id']: item.attrib for item in ElementTree.fromstring(archive.read(rel_path))}
+
+
+def sheet_notes(archive, sheet, relationships):
+    notes = {}
+    for ref, relationship in relationships.items():
+        if relationship['Type'].endswith('/comments'):
+            comments = relationship_part(archive, sheet, relationships, ref, 'comments')
+            notes.update((comment.attrib['ref'], ''.join(t.text or '' for t in comment.iter(f'{MAIN_NS}t')))
+                         for comment in comments.iter(f'{MAIN_NS}comment'))
+    return notes
+
+
+def checkbox_styles(archive):
+    feature_ns = '{http://schemas.microsoft.com/office/spreadsheetml/2022/featurepropertybag}'
+    part = 'xl/featurePropertyBag/featurePropertyBag.xml'
+    if part not in archive.namelist():
+        return set()
+    bags = list(ElementTree.fromstring(archive.read(part)))
+    mapper = next((bag for bag in bags if bag.get('type') == 'XFComplements'), None)
+    if mapper is None:
+        return set()
+    mapped = mapper.findall(f'{feature_ns}a/{feature_ns}bagId')
+    complements = set()
+    for index, ref in enumerate(mapped):
+        controls = bags[int(ref.text)].find(f'{feature_ns}bagId[@k="XFControls"]')
+        if controls is not None:
+            control = bags[int(controls.text)].find(f'{feature_ns}bagId[@k="CellControl"]')
+            if control is not None and bags[int(control.text)].get('type') == 'Checkbox':
+                complements.add(index)
+    styles = ElementTree.fromstring(archive.read('xl/styles.xml'))
+    result = set()
+    for index, style in enumerate(styles.find(f'{MAIN_NS}cellXfs')):
+        complement = style.find(f'{MAIN_NS}extLst/{MAIN_NS}ext/{feature_ns}xfComplement')
+        if complement is not None and int(complement.attrib['i']) in complements:
+            result.add(str(index))
+    return result
+
+
+def previous_invoice_edits(path, files):
+    from workbook import INVOICE_BASELINE, INVOICE_CHECKBOX, INVOICE_SOURCE, invoice_source_key
+
+    entries = {key: entry for entry in files if entry.get('kind') == 'invoice'
+               if (key := invoice_source_key(entry))}
+    with ZipFile(path) as archive:
+        workbook = ElementTree.fromstring(archive.read('xl/workbook.xml'))
+        sheet = next((sheet for sheet in workbook.findall(f'{MAIN_NS}sheets/{MAIN_NS}sheet')
+                      if sheet.get('name') == '标准发票明细'), None)
+        if sheet is None:
+            raise ValueError('前次工作簿缺少标准发票明细')
+        relationships = sheet_relationships(archive, 'xl/workbook.xml')
+        ref = sheet.attrib[REL_ID]
+        doc = relationship_part(archive, 'xl/workbook.xml', relationships, ref, 'worksheet')
+        target = relationships[ref]['Target']
+        sheet_path = target.lstrip('/') if target.startswith('/') else normpath(join('xl', target))
+        rows = workbook_rows(doc, shared_strings(archive))
+        columns = {name: col for col, name in rows.pop('1', {}).items()}
+        if INVOICE_CHECKBOX not in columns and INVOICE_SOURCE not in columns:
+            return  # A workbook created before the checkbox feature has no values to inherit.
+        if not {INVOICE_CHECKBOX, INVOICE_SOURCE, INVOICE_BASELINE, '记录编号'} <= columns.keys():
+            raise ValueError('前次工作簿缺少用于匹配替票选择的字段')
+        styles = checkbox_styles(archive)
+        cells = {cell.attrib['r']: cell for cell in doc.iter(f'{MAIN_NS}c')}
+        notes = sheet_notes(archive, sheet_path, sheet_relationships(archive, sheet_path))
+        seen = set()
+        for index, row in rows.items():
+            key = row.get(columns[INVOICE_SOURCE])
+            if key not in entries:
+                continue
+            if key in seen or not row.get(columns['记录编号']):
+                raise ValueError('前次工作簿有重复或不完整的发票来源匹配记录')
+            seen.add(key)
+            address = columns[INVOICE_CHECKBOX] + index
+            checkbox = cells.get(address)
+            checked = row.get(columns[INVOICE_CHECKBOX])
+            if (checkbox is None or checkbox.get('t') != 'b' or checkbox.get('s') not in styles
+                    or checkbox.find(f'{MAIN_NS}f') is not None or checked not in ('0', '1')):
+                raise ValueError(f'前次工作簿 {address} 缺少有效的 Boolean 复选框')
+            edit = {'value': checked == '1'}
+            if notes.get(address):
+                edit['note'] = notes[address]
+            entries[key]['replacement_edit'] = edit
+
+
 def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, expected):
-    from workbook import SCREEN_ORDER_NAMES, STATES, evidence_link_target, screenshot_order_names
+    from workbook import (
+        INVOICE_BASELINE, INVOICE_CHECKBOX, INVOICE_SOURCE, SCREEN_ORDER_NAMES, STATES, evidence_link_target,
+        invoice_replacement, invoice_source_key, screenshot_order_names,
+    )
     from xlsxwriter.utility import xl_col_to_name
 
     header = rows.pop('1', {})
@@ -495,9 +594,7 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
     table_ref = doc.find(f'{MAIN_NS}tableParts/{MAIN_NS}tablePart')
     if table_ref is None:
         raise ValueError(f'{kind} 缺少 Excel 表格')
-    rel_path = join(dirname(sheet), '_rels', sheet.rsplit('/', 1)[-1] + '.rels')
-    relationships = {item.attrib['Id']: item.attrib for item in
-                     ElementTree.fromstring(archive.read(rel_path))}
+    relationships = sheet_relationships(archive, sheet)
     table = relationship_part(archive, sheet, relationships, table_ref.attrib[REL_ID], 'table')
     if table.find(f'{MAIN_NS}autoFilter') is None:
         raise ValueError(f'{kind} 缺少 Excel 表格筛选')
@@ -515,12 +612,10 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
                    for item in validations):
             raise ValueError('替票状态下拉框缺失或选项不正确')
 
-    notes = {}
-    for ref, relationship in relationships.items():
-        if relationship['Type'].endswith('/comments'):
-            comments = relationship_part(archive, sheet, relationships, ref, 'comments')
-            notes.update((comment.attrib['ref'], ''.join(t.text or '' for t in comment.iter(f'{MAIN_NS}t')))
-                         for comment in comments.iter(f'{MAIN_NS}comment'))
+    notes = sheet_notes(archive, sheet, relationships)
+    if INVOICE_CHECKBOX in columns:
+        styles = checkbox_styles(archive)
+        cells = {cell.attrib['r']: cell for cell in doc.iter(f'{MAIN_NS}c')}
     links = {}
     for link in doc.findall(f'{MAIN_NS}hyperlinks/{MAIN_NS}hyperlink'):
         relationship = relationships.get(link.get(REL_ID), {})
@@ -570,19 +665,37 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, group_conflicts, exp
         elif entry.get('parse_failed'):
             if row.get('E') != '待人工核实' or any(row.get(col) is not None for col in ('B', 'C', 'D')):
                 raise ValueError(f'{record_id} 缺少发票解析失败占位记录')
+        if kind == 'invoice' and INVOICE_CHECKBOX in columns:
+            address = columns[INVOICE_CHECKBOX] + index
+            checkbox = cells.get(address)
+            baseline = cells.get(columns[INVOICE_BASELINE] + index)
+            inclusion = cells.get(columns['统计计入'] + index)
+            default, _, _ = invoice_replacement(entry)
+            if (checkbox is None or checkbox.get('t') != 'b' or checkbox.get('s') not in styles
+                    or checkbox.find(f'{MAIN_NS}f') is not None
+                    or row.get(columns[INVOICE_CHECKBOX]) not in ('0', '1')
+                    or baseline is None or baseline.get('t') != 'b'
+                    or row.get(columns[INVOICE_BASELINE]) != str(int(default))
+                    or row.get(columns[INVOICE_SOURCE]) != invoice_source_key(entry)):
+                raise ValueError(f'{record_id} 的原生替票复选框或来源基准缺失')
+            if (inclusion is None or inclusion.find(f'{MAIN_NS}f') is None
+                    or row.get(columns['统计计入']) not in ('是', '否', '待核实')):
+                raise ValueError(f'{record_id} 缺少自动计算的统计计入状态')
     if links != expected_links:
         raise ValueError(f'{kind} 的工作簿链接与对应证据副本不匹配')
 
 
 def verify_workbook(workbook, evidence_root, result):
     from workbook import (
-        FILE_METRICS, INVOICE, SHEET_NAMES, UNCLASSIFIED, file_counts, invoice_id, screenshot_headers, screenshot_id,
+        FILE_METRICS, INVOICE_SUMMARY_LAYOUT, SHEET_NAMES, UNCLASSIFIED, file_counts, invoice_headers,
+        invoice_id, screenshot_headers, screenshot_id,
     )
 
     layout_version = result.get('layout_version', 1)
     current = layout_version >= 2
     layout = SHEET_NAMES if current else SHEET_NAMES[:3]
-    details = [('screenshot', screenshot_headers(layout_version)), ('invoice', INVOICE)]
+    replacement_summary = layout_version >= INVOICE_SUMMARY_LAYOUT
+    details = [('screenshot', screenshot_headers(layout_version)), ('invoice', invoice_headers(layout_version))]
     if current:
         details.append(('unclassified', UNCLASSIFIED))
     expected = {kind: {} for kind, _ in details}
@@ -614,8 +727,7 @@ def verify_workbook(workbook, evidence_root, result):
         if (tuple(sheet.attrib['name'] for sheet in sheets) != layout
                 or any(sheet.get('state', 'visible') != 'visible' for sheet in sheets)):
             raise ValueError('可见工作表不符合 Excel 设计')
-        strings = [''.join(t.text or '' for t in item.iter(f'{MAIN_NS}t')) for item in
-                   ElementTree.fromstring(archive_file.read('xl/sharedStrings.xml'))]
+        strings = shared_strings(archive_file)
         for index, name in enumerate(layout):
             sheet = f'xl/worksheets/sheet{index + 1}.xml'
             doc = ElementTree.fromstring(archive_file.read(sheet))
@@ -627,12 +739,17 @@ def verify_workbook(workbook, evidence_root, result):
                 raise ValueError(f'{name} 含有 Excel 公式错误')
             rows = workbook_rows(doc, strings)
             if index == 0:
-                required_rows = [10, 11, 12, 15, 16, 17, 18, *range(21, 41 if current else 36)]
+                if replacement_summary:
+                    required_rows = [*range(10, 17), *range(19, 26), *range(28, 48), 50]
+                    if (formulas.get('C50') != 'C12+C20' or rows.get('50', {}).get('B') != '全部金额'):
+                        raise ValueError('全部金额公式或指标缺失')
+                else:
+                    required_rows = [10, 11, 12, 15, 16, 17, 18, *range(21, 41 if current else 36)]
                 if not {f'C{row}' for row in required_rows} <= formulas.keys():
                     raise ValueError('总览统计公式缺失')
                 if current:
                     counts = file_counts(result['files'])
-                    for row, (key, label) in enumerate(FILE_METRICS, 36):
+                    for row, (key, label) in enumerate(FILE_METRICS, 43 if replacement_summary else 36):
                         if rows[str(row)].get('B') != label or rows[str(row)].get('C') != str(counts[key]):
                             raise ValueError(f'总览统计与文件结果不符: {label}')
             else:
@@ -656,6 +773,9 @@ def preview(args):
         entry['issues'] = [entry[key] for key in ('issue', 'integrity_issue') if key in entry]
         if entry.get('kind') in PARSE_KINDS:
             parse_record(entry, payload)
+
+    if previous := getattr(args, 'previous_workbook', None):
+        previous_invoice_edits(previous, files)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix='.发票预览-', dir=output.parent) as temp:
@@ -868,13 +988,14 @@ def main():
             command.add_argument('--classification', type=Path, required=True)
         elif action is preview:
             command.add_argument('--parsed', type=Path, required=True)
+            command.add_argument('--previous-workbook', type=Path, help='重跑时继承上一份工作簿的发票替票选择')
         elif action is finish:
             command.add_argument('--decision', choices=('keep', 'deduplicate'), required=True)
     args = parser.parse_args()
     args.run = args.run.resolve()
     try:
         print(json.dumps(args.action(args), ensure_ascii=False, indent=2))
-    except (OSError, ValueError, KeyError, TypeError, ImportError, BadZipFile, ElementTree.ParseError) as error:
+    except (OSError, ValueError, KeyError, TypeError, IndexError, ImportError, BadZipFile, ElementTree.ParseError) as error:
         parser.exit(1, f'发票整理失败: {error}\n')
 
 
