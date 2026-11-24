@@ -69,6 +69,8 @@
 
 `classification.json` 是以清单文件 ID 为键的对象。为每个候选填写分类。PDF 可归类为 `invoice` 或 `unclassified`，图片同时支持 `screenshot`。无法分类时填简短原因。缺少分类或分类条目无效时，该候选进入待分类归档。
 
+普通发票和机票行程单统一分类为 `invoice`，再按[发票规则](invoice-rules.md)核验各自的 `number`、`items`、`amount`。
+
 ```json
 {
   "SRC-001": {"kind": "screenshot"},
