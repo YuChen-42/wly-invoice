@@ -11,17 +11,21 @@ import re
 import shutil
 import sys
 from tempfile import TemporaryDirectory
+from time import sleep
 from urllib.parse import unquote
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
+
+from business import BUSINESS_TYPE, BUSINESS_TYPES, IMAGE_KINDS, UNDECIDED
 
 
 OUTPUT = '发票整理结果'
 WORKBOOK = '发票汇总.xlsx'
 REVIEW_WORKBENCH = '审核工作台'
 REVIEW_TEMPLATE = Path(__file__).resolve().parents[1] / 'assets' / 'review-workbench'
-PARSE_KINDS = frozenset({'screenshot', 'invoice'})
-EVIDENCE = {'screenshot': '图片截图', 'invoice': '标准发票', 'unclassified': '待分类'}
+PARSE_KINDS = IMAGE_KINDS | {'invoice'}
+EVIDENCE = {'screenshot': '图片截图', 'invoice': '标准发票', 'unclassified': '待分类',
+            'nonstandard': '非标准图片'}
 IMAGES = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.tif', '.tiff',
           '.heic', '.heif', '.avif'}
 
@@ -165,7 +169,7 @@ def prepare(args):
         record = classes.get(entry['id'])
         allowed = {'invoice', 'unclassified'}
         if entry['ext'] in IMAGES:
-            allowed.add('screenshot')
+            allowed.update(IMAGE_KINDS)
         try:
             if entry['id'] not in classes:
                 raise ValueError('未返回分类结果')
@@ -182,12 +186,13 @@ def prepare(args):
 
     source = Path(manifest['input'])
     for entry in entries:
-        if entry['kind'] == 'screenshot':
+        if entry['kind'] in IMAGE_KINDS:
             try:
                 original = input_file(source, entry)
                 entry['sha256'] = entry.get('original_sha256') or digest(original)
             except (ValueError, OSError) as error:
-                entry['issue'] = f'截图哈希失败: {error}'
+                media = '截图' if entry['kind'] == 'screenshot' else '非标准图片'
+                entry['issue'] = f'{media}哈希失败: {error}'
     save_json(target, manifest)
     return manifest
 
@@ -216,6 +221,15 @@ def optional_order_name(value):
     return (value.strip()[:32767] or None) if isinstance(value, str) else None
 
 
+def business_type(entry, value, context):
+    if value is None or value == '':
+        return UNDECIDED
+    if value not in BUSINESS_TYPES:
+        entry['issues'].append(f'{context}的业务类型不在固定选项中，已标记待判断')
+        return UNDECIDED
+    return value
+
+
 def parse_order(entry, order, index):
     try:
         if not isinstance(order, dict):
@@ -241,7 +255,9 @@ def parse_order(entry, order, index):
         products = []
     names = [name for value in products if (name := optional_order_name(value))]
     return {'amount': paid, 'boundary': boundary, 'reason': reason,
-            'merchant': optional_order_name(order.get('merchant')), 'products': names or None}
+            'merchant': optional_order_name(order.get('merchant')), 'products': names or None,
+            'business_type': business_type(entry, order.get('business_type'), f'记录 {index}'),
+            'remark': optional_order_name(order.get('remark')) if entry['kind'] == 'nonstandard' else None}
 
 
 def parse_screenshot(entry, record):
@@ -254,6 +270,8 @@ def parse_screenshot(entry, record):
         parse_failure(entry, error)
     orders = required(record, 'orders')
     if orders is None:
+        if entry['kind'] == 'nonstandard':
+            entry['business_type'] = business_type(entry, record.get('business_type'), '待拆分记录')
         return
     if not isinstance(orders, list) or not orders:
         raise ValueError('订单结构无法解析: orders 必须为非空列表或 null')
@@ -274,7 +292,8 @@ def parse_invoice(entry, record):
         if not items or None in items or len('\n'.join(items)) > 32767:
             raise ValueError('单文件数据验证失败: items 必须是 Excel 可容纳的非空项目列表')
     total = amount(required(record, 'amount'))
-    entry.update(number=number, items=items, amount=total)
+    entry.update(number=number, items=items, amount=total,
+                 business_type=business_type(entry, record.get('business_type'), '发票'))
     if reason:
         entry['issues'].append(reason)
     for key, field in [('number', '发票号码'), ('items', '项目名称'), ('amount', '价税合计')]:
@@ -283,37 +302,45 @@ def parse_invoice(entry, record):
 
 
 def parse_record(entry, payload):
-    screenshot = entry['kind'] == 'screenshot'
-    if screenshot:
+    image = entry['kind'] in IMAGE_KINDS
+    if image:
         entry.update(platform='待识别平台', orders=None)
     else:
-        entry.update(number=None, items=None, amount=None)
+        entry.update(number=None, items=None, amount=None, business_type=UNDECIDED)
     try:
         if entry['id'] not in payload:
             raise ValueError('Agent 未返回解析结果')
         record = payload[entry['id']]
         if not isinstance(record, dict):
             raise ValueError('数据类型不正确: 解析结果必须是对象')
-        if screenshot:
+        if entry['kind'] == 'nonstandard' and record.get('orders') == []:
+            reason = label(record.get('reason'), 'reason') or '图片未识别出有效业务记录'
+            entry.update(kind='unclassified', issue=reason)
+            entry['issues'].append(reason)
+            return
+        if image:
             parse_screenshot(entry, record)
         else:
             parse_invoice(entry, record)
     except ValueError as error:
         parse_failure(entry, error)
-    if screenshot:
+    if image:
         if entry.get('parse_failed'):
             entry['platform'] = '待识别平台'
         if entry['platform'] == '待识别平台':
             entry['issues'].append('平台待识别')
         if None in (entry['orders'] or [None]):
-            entry['issues'].append('截图内容待人工拆分')
+            media = '截图' if entry['kind'] == 'screenshot' else '非标准图片'
+            entry['issues'].append(f'{media}内容待人工拆分')
 
 
 def archive(manifest, staging):
     counters = Counter()
     names = Counter(Path(entry['path']).name.casefold()
                     for entry in manifest['files'] if entry.get('kind') == 'invoice')
-    for folder in EVIDENCE.values():
+    for kind, folder in EVIDENCE.items():
+        if kind == 'nonstandard' and not any(entry.get('kind') == kind for entry in manifest['files']):
+            continue
         (staging / '证据文件' / folder).mkdir(parents=True)
     for entry in manifest['files']:
         kind = entry.get('kind')
@@ -326,7 +353,7 @@ def archive(manifest, staging):
             platform = platform or '待识别平台'
             counters[platform.casefold()] += 1
             name = f"{platform}_{counters[platform.casefold()]:03}{Path(name).suffix}"
-        elif kind == 'unclassified' or names[name.casefold()] > 1:
+        elif kind in ('nonstandard', 'unclassified') or names[name.casefold()] > 1:
             folder /= entry['id']
         destination = staging / folder / name
         try:
@@ -372,16 +399,19 @@ def conflict_reasons(kind, members, *, legacy=False):
 
     platforms = {member['platform'] for member in members} - {'待识别平台'}
     reasons = ['平台识别不一致'] if len(platforms) > 1 else []
+    if len({member['kind'] for member in members}) > 1:
+        reasons.append('相同图片使用了不同的解析通道')
+    media = '截图' if all(member['kind'] == 'screenshot' for member in members) else '图片'
     orders = [member['orders'] for member in members]
     if any(member.get('parse_failed') for member in members):
-        return [*reasons, '组内截图解析失败，待人工核实']
+        return [*reasons, f'组内{media}解析失败，待人工核实']
     counts = {None if rows is None else len(rows) for rows in orders}
     if len(counts) > 1:
         return [*reasons, '订单数量或拆分状态不一致']
     if orders[0] is None and legacy:
         return reasons
     if any(None in (rows or [None]) for rows in orders):
-        return [*reasons, '组内截图无法确认订单拆分，待人工核实']
+        return [*reasons, f'组内{media}无法确认订单拆分，待人工核实']
     if any([row['boundary'] for row in rows] != [row['boundary'] for row in orders[0]]
            for rows in orders[1:]):
         reasons.append('订单拆分边界不一致')
@@ -399,8 +429,9 @@ def duplicate_partitions(files):
     partitions = defaultdict(list)
     for entry in files:
         kind = entry.get('kind')
-        if kind == 'screenshot':
+        if kind in IMAGE_KINDS:
             key = entry.get('sha256')
+            kind = 'screenshot'
         elif kind == 'invoice':
             key = reviewed_invoice_field(entry, 'number')
         else:
@@ -413,7 +444,7 @@ def duplicate_partitions(files):
 def duplicate_groups(files):
     groups = []
     for members in duplicate_partitions(files):
-        kind = members[0]['kind']
+        kind = 'invoice' if members[0]['kind'] == 'invoice' else 'screenshot'
         reasons = conflict_reasons(kind, members)
         group_id = f'DUP-{len(groups) + 1:03}'
         for member in members:
@@ -427,13 +458,13 @@ def duplicate_groups(files):
 
 
 def report(result):
-    from workbook import LAYOUT_VERSION, file_counts
+    from workbook import LAYOUT_VERSION, REVIEW_LAYOUT, file_counts
 
     files, groups = result['files'], result['groups']
     workbook = Path(result['output']) / WORKBOOK
     workbench = workbook.parent / REVIEW_WORKBENCH / 'index.html'
     review = {}
-    if (result['phase'] == 'final' and result.get('layout_version', 1) >= LAYOUT_VERSION
+    if (result['phase'] == 'final' and result.get('layout_version', 1) == REVIEW_LAYOUT
             and workbench.is_file()):
         review = {'review_workbench': workbench.as_uri()}
     return {
@@ -444,6 +475,8 @@ def report(result):
         **file_counts(files),
         'screenshot_rows': sum(row_count(entry) for entry in files
                                if entry.get('kind') == 'screenshot' and not entry.get('removed')),
+        **({'nonstandard_rows': sum(row_count(entry) for entry in files if entry.get('kind') == 'nonstandard')}
+           if result.get('layout_version', 1) >= LAYOUT_VERSION else {}),
         'invoice_rows': sum(entry.get('kind') == 'invoice' and not entry.get('removed') for entry in files),
         'duplicate_screenshot_groups': sum(group['kind'] == 'screenshot' for group in groups),
         'duplicate_screenshot_records': sum(group['record_count'] for group in groups if group['kind'] == 'screenshot'),
@@ -586,15 +619,17 @@ def checkbox_controls(archive, sheet, document, relationships):
 
 
 def detail_sheet_parts(archive):
-    from workbook import SHEET_NAMES
+    from workbook import DETAIL_SHEETS
 
     root = 'xl/workbook.xml'
     workbook = ElementTree.fromstring(archive.read(root))
     relationships = sheet_relationships(archive, root)
     sheets = {sheet.attrib['name']: sheet.attrib[REL_ID]
               for sheet in workbook.findall(f'{MAIN_NS}sheets/{MAIN_NS}sheet')}
-    for kind, name in zip(('screenshot', 'invoice'), SHEET_NAMES[1:3]):
+    for kind, name in DETAIL_SHEETS.items():
         if name not in sheets:
+            if kind == 'nonstandard':
+                continue
             raise ValueError(f'前次工作簿缺少 {name}')
         ref = sheets[name]
         document = relationship_part(archive, root, relationships, ref, 'worksheet')
@@ -646,10 +681,15 @@ def read_detail_edits(rows, index, cols, cells, notes, kind):
             value = prior_cell(row, cells, cols[field], index, boolean=boolean, money=money)
         if baseline in cols:
             original = prior_cell(row, cells, cols[baseline], index, boolean=boolean, money=money)
-        elif field in ('替票状态', REMARK):
+        elif field in ('替票状态', REMARK, BUSINESS_TYPE):
             original = None
         else:
             continue  # Older layouts do not have a baseline for every editable text field.
+        if field == BUSINESS_TYPE:
+            if value not in BUSINESS_TYPES:
+                continue
+            if original not in BUSINESS_TYPES:
+                original = UNDECIDED if value != UNDECIDED else None
         # A saved Boolean choice remains authoritative even when it matches its old baseline.
         if boolean or value != original:
             values[field] = value
@@ -658,7 +698,7 @@ def read_detail_edits(rows, index, cols, cells, notes, kind):
 
 
 def previous_workbook_edits(path, files):
-    from workbook import INVOICE_SOURCE, REPEAT, ROW_KEY, detail_records
+    from workbook import DETAIL_SHEETS, INVOICE_SOURCE, REPEAT, ROW_KEY, detail_records
 
     warnings = []
     with ZipFile(path) as archive:
@@ -700,7 +740,7 @@ def previous_workbook_edits(path, files):
                     edit['notes'].setdefault(REPEAT, old_note)
                 entry.setdefault('edits', {})[str(position)] = edit
             if unmatched:
-                name = '截图订单明细' if kind == 'screenshot' else '标准发票明细'
+                name = DETAIL_SHEETS[kind]
                 warnings.append(f'上一份工作簿的{name}中有 {unmatched} 条人工修改记录无法匹配本次来源。')
     return warnings
 
@@ -755,8 +795,8 @@ def previous_evidence_rows(path, doc, rows, cols, rels, kind, entries):
 
 def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
     from workbook import (
-        EDITABLE, INCLUDE, INVOICE_BASELINE, INVOICE_CHECKBOX, INVOICE_SOURCE, INVOICE_VISIBLE, REPEAT,
-        REVIEW, REVIEW_STATES, ROW_KEY, SCREEN_ORDER_NAMES, SCREEN_VISIBLE, STATES, checkbox_fields, checkbox_value_column,
+        EDITABLE, INCLUDE, INVOICE_BASELINE, INVOICE_CHECKBOX, INVOICE_SOURCE, REPEAT,
+        REVIEW, REVIEW_STATES, ROW_KEY, SCREEN_ORDER_NAMES, STATES, checkbox_fields, checkbox_value_column,
         detail_data, detail_formulas, screenshot_order_names, source_key,
     )
     from xlsxwriter.utility import xl_cell_to_rowcol, xl_col_to_name
@@ -778,7 +818,7 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
     if pane is None or pane.get('state') != 'frozen' or pane.get('ySplit') != '1':
         raise ValueError(f'{kind} 上未冻结首行')
     if manual:
-        visible = len(SCREEN_VISIBLE if kind == 'screenshot' else INVOICE_VISIBLE) + (REVIEW in columns)
+        visible = headers.index('源文件') + 1 + (REVIEW in columns)
         hidden = {index for col in doc.findall(f'{MAIN_NS}cols/{MAIN_NS}col') if col.get('hidden') == '1'
                   for index in range(int(col.attrib['min']), int(col.attrib['max']) + 1)}
         if (pane.get('xSplit') != '1' or hidden.intersection(range(1, visible + 1))
@@ -796,8 +836,10 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
     if kind in PARSE_KINDS and not doc.findall(f'{MAIN_NS}conditionalFormatting/{MAIN_NS}cfRule'):
         raise ValueError(f'{kind} 缺少条件格式规则')
     validations = doc.findall(f'{MAIN_NS}dataValidations/{MAIN_NS}dataValidation')
-    if REVIEW in columns:
-        col = columns[REVIEW]
+    for field, options in [(REVIEW, REVIEW_STATES), (BUSINESS_TYPE, BUSINESS_TYPES)]:
+        if field not in columns:
+            continue
+        col = columns[field]
         last_row = max(2, len(expected) + 1)
         filter_end = xl_cell_to_rowcol(table_filter.attrib['ref'].split(':')[-1])
         table_columns = [item.get('name') for item in table.findall(f'{MAIN_NS}tableColumns/{MAIN_NS}tableColumn')]
@@ -805,12 +847,13 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
                 or filter_end != (last_row - 1, len(headers) - 1)
                 or not any(item.get('type') == 'list'
                            and (item.get('sqref') or '').split(':')[0] == col + '2'
-                           and item.get('sqref', '').split(':')[-1].startswith(col)
+                           and item.get('sqref', '').split(':')[-1].rstrip('0123456789') == col
                            and xl_cell_to_rowcol(item.attrib['sqref'].split(':')[-1])[0] >= last_row - 1
-                           and item.findtext(f'{MAIN_NS}formula1') == '"' + ','.join(REVIEW_STATES) + '"'
+                           and item.get('showDropDown') != '1'
+                           and item.findtext(f'{MAIN_NS}formula1') == '"' + ','.join(options) + '"'
                            for item in validations)):
-            raise ValueError(f'{kind} 的人工审核情况未纳入表格或缺少正确的五选项下拉框')
-    if kind == 'screenshot':
+            raise ValueError(f'{kind} 的{field}未纳入表格或下拉选项不正确')
+    if kind in IMAGE_KINDS:
         substitution_cell = columns['替票状态'] + '2'
         if not any(item.get('type') == 'list'
                    and (item.get('sqref') or '').split(':', 1)[0] == substitution_cell
@@ -864,9 +907,14 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
             continue
         if manual:
             data = detail_data(entry, position, order, key, groups)
-            for field in (REPEAT, ROW_KEY, *(('来源文件编号', '订单拆分状态') if kind == 'screenshot' else ())):
+            for field in (REPEAT, ROW_KEY, *(('来源文件编号', '订单拆分状态') if kind in IMAGE_KINDS else ())):
                 if row.get(columns[field]) != data[field]:
                     raise ValueError(f'{record_id} 的 {field} 与来源不符')
+            if BUSINESS_TYPE in columns:
+                type_baseline = EDITABLE[kind][BUSINESS_TYPE]
+                if (row.get(columns[BUSINESS_TYPE]) not in BUSINESS_TYPES
+                        or row.get(columns[type_baseline]) != data[type_baseline]):
+                    raise ValueError(f'{record_id} 的业务类型或初始值不符')
             for field in checkbox_fields(kind):
                 address = columns[field] + index
                 checkbox = cells.get(address)
@@ -925,18 +973,22 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
 
 def verify_workbook(workbook, evidence_root, result):
     from workbook import (
-        FILE_METRICS, INVOICE_SUMMARY_LAYOUT, MANUAL_LAYOUT, SHEET_NAMES, SUMMARY_FILE_ROW, SUMMARY_TOTAL_ROW,
-        UNCLASSIFIED, detail_records, file_counts, invoice_headers, invoice_id, screenshot_headers, screenshot_id,
+        FILE_METRICS, INVOICE_SUMMARY_LAYOUT, LAYOUT_VERSION, MANUAL_LAYOUT, SHEET_NAMES,
+        SUMMARY_FILE_ROW, SUMMARY_TOTAL_ROW, UNCLASSIFIED, detail_records, file_counts, invoice_headers,
+        record_id, screenshot_headers,
         verify_dashboard,
     )
 
     layout_version = result.get('layout_version', 1)
     current = layout_version >= 2
-    layout = SHEET_NAMES if current else SHEET_NAMES[:3]
+    modern = layout_version >= LAYOUT_VERSION
+    layout = SHEET_NAMES if modern else SHEET_NAMES[:4] if current else SHEET_NAMES[:3]
     replacement_summary = layout_version >= INVOICE_SUMMARY_LAYOUT
     details = [('screenshot', screenshot_headers(layout_version)), ('invoice', invoice_headers(layout_version))]
     if current:
         details.append(('unclassified', UNCLASSIFIED))
+    if modern:
+        details.append(('nonstandard', screenshot_headers(layout_version)))
     expected = {kind: {} for kind, _ in details}
     manual = layout_version >= MANUAL_LAYOUT
     groups = {group['id']: group for group in result['groups']}
@@ -955,9 +1007,9 @@ def verify_workbook(workbook, evidence_root, result):
                 copies.add(copy)
                 if entry.get('original_sha256') and digest(copy) != entry['original_sha256']:
                     raise ValueError(f"{entry['id']} 的证据文件内容与原始扫描清单不符")
-            if kind == 'unclassified' and evidence != Path(
+            if kind in ('nonstandard', 'unclassified') and evidence != Path(
                     '证据文件', EVIDENCE[kind], entry['id'], Path(entry['path']).name).as_posix():
-                raise ValueError(f"{entry['id']} 的待分类归档路径有误")
+                raise ValueError(f"{entry['id']} 的证据归档路径有误")
         elif not (entry.get('copy_failed') or entry.get('evidence_failed')
                   or any(issue.startswith(('证据复制失败:', '证据无法验证:')) for issue in entry['issues'])):
             raise ValueError(f"{entry['id']} 缺少证据副本或异常说明")
@@ -965,7 +1017,7 @@ def verify_workbook(workbook, evidence_root, result):
             expected[kind][entry['id']] = entry, None, None, None
         else:
             for index, order, key in detail_records(entry):
-                identifier = screenshot_id(entry, index) if kind == 'screenshot' else invoice_id(entry)
+                identifier = record_id(entry, index)
                 expected[kind][identifier] = entry, order, index, key
 
     with ZipFile(workbook) as archive_file:
@@ -986,8 +1038,8 @@ def verify_workbook(workbook, evidence_root, result):
                 raise ValueError(f'{name} 含有 Excel 公式错误')
             rows = workbook_rows(doc, strings)
             if index == 0:
-                if manual and rows.get('2', {}).get('A') == '发票整理总览':
-                    verify_dashboard(formulas, rows, result['files'])
+                if modern or (manual and rows.get('2', {}).get('A') == '发票整理总览'):
+                    verify_dashboard(formulas, rows, result['files'], modern)
                     continue
                 if manual:
                     required_rows = [*range(10, 17), *range(19, 26), *range(28, 32), *range(34, 49),
@@ -1014,6 +1066,19 @@ def verify_workbook(workbook, evidence_root, result):
                 verify_detail(archive_file, sheet, doc, rows, headers, kind, groups, expected[kind])
 
 
+def publish_directory(staged, target):
+    for delay in (0.05, 0.15, 0.45, 0.75):
+        try:
+            staged.rename(target)
+            return
+        except PermissionError as error:
+            # Windows can briefly deny a rename while newly copied files are still open.
+            if getattr(error, 'winerror', None) not in (5, 32, 33) or target.exists() or target.is_symlink():
+                raise
+            sleep(delay)
+    staged.rename(target)
+
+
 def bundle_review_workbench(output):
     target = output / REVIEW_WORKBENCH
     if target.exists() or target.is_symlink():
@@ -1021,11 +1086,11 @@ def bundle_review_workbench(output):
     with TemporaryDirectory(prefix='.审核工作台-', dir=output) as temp:
         staged = Path(temp) / REVIEW_WORKBENCH
         shutil.copytree(REVIEW_TEMPLATE, staged)
-        staged.rename(target)
+        publish_directory(staged, target)
 
 
 def preview(args):
-    from workbook import LAYOUT_VERSION, write_workbook
+    from workbook import LAYOUT_VERSION, REVIEW_LAYOUT, write_workbook
 
     target = args.run / 'result.json'
     if target.exists():
@@ -1036,10 +1101,20 @@ def preview(args):
         raise ValueError('结果目录已存在')
     files = result['files']
     payload = checked_mapping(args.parsed, {row['id'] for row in files if row.get('kind') in PARSE_KINDS})
+    next_nonstandard_record = 1
     for entry in files:
         entry['issues'] = [entry[key] for key in ('issue', 'integrity_issue') if key in entry]
         if entry.get('kind') in PARSE_KINDS:
             parse_record(entry, payload)
+        if entry.get('kind') == 'nonstandard':
+            entry['first_record'] = next_nonstandard_record
+            next_nonstandard_record += row_count(entry)
+
+    # Existing in-process review callers pass a Namespace from before this option existed.
+    # The CLI always supplies the option, which defaults to the five-sheet layout.
+    review_compatible = getattr(args, 'review_compatible', True)
+    if review_compatible and next_nonstandard_record > 1:
+        raise ValueError('四表审核兼容模式无法容纳非标准图片记录。请生成五表工作簿并在 Excel 或 WPS 中审核。')
 
     if previous := getattr(args, 'previous_workbook', None):
         result['inheritance_warnings'] = previous_workbook_edits(previous.resolve(), files)
@@ -1048,22 +1123,24 @@ def preview(args):
     with TemporaryDirectory(prefix='.发票预览-', dir=output.parent) as temp:
         staging = Path(temp) / OUTPUT
         archive(result, staging)
-        result.update(groups=duplicate_groups(files), phase='preview', layout_version=LAYOUT_VERSION)
+        result.update(groups=duplicate_groups(files), phase='preview',
+                      layout_version=REVIEW_LAYOUT if review_compatible else LAYOUT_VERSION)
         write_workbook(staging / WORKBOOK, result)
         verify_workbook(staging / WORKBOOK, staging, result)
-        bundle_review_workbench(staging)
-        staging.rename(output)
+        if review_compatible:
+            bundle_review_workbench(staging)
+        publish_directory(staging, output)
     save_json(target, result)
     return report(result)
 
 
 def finish(args):
-    from workbook import LAYOUT_VERSION
+    from workbook import REVIEW_LAYOUT
 
     target = args.run / 'result.json'
     result = read_json(target)
     verify_result(args.run, result)
-    if result.get('layout_version', 1) >= LAYOUT_VERSION:
+    if result.get('layout_version', 1) == REVIEW_LAYOUT:
         bundle_review_workbench(Path(result['output']))
     if result['phase'] != 'final':
         result['phase'] = 'final'
@@ -1072,6 +1149,8 @@ def finish(args):
 
 
 def verify_sources(manifest, result):
+    from workbook import LAYOUT_VERSION
+
     if (manifest['input'], manifest['output']) != (result['input'], result['output']):
         raise ValueError('结果目录或原始输入与扫描清单不符')
     source = Path(manifest['input'])
@@ -1079,6 +1158,7 @@ def verify_sources(manifest, result):
     if files.keys() != {entry['id'] for entry in manifest['files']} or len(files) != len(result['files']):
         raise ValueError('本次扫描清单缺少处理结果或存在重复来源编号')
     integrity_errors = []
+    next_nonstandard_record = 1
     for original in manifest['files']:
         record = files[original['id']]
         name = original['path']
@@ -1086,6 +1166,11 @@ def verify_sources(manifest, result):
                 or not isinstance(record.get('issues'), list)):
             raise ValueError(f"{original['id']} 的来源或处理结果不完整")
         kind = record.get('kind')
+        if kind == 'nonstandard':
+            if (result.get('layout_version', 1) < LAYOUT_VERSION
+                    or record.get('first_record') != next_nonstandard_record):
+                raise ValueError(f'{name} 的非标准图片记录编号不连续或布局不匹配')
+            next_nonstandard_record += row_count(record)
         allowed = set(EVIDENCE) if original.get('ext') in IMAGES else {'invoice', 'unclassified'}
         if original['candidate']:
             if result.get('layout_version', 1) >= 2 or kind != 'unclassified':
@@ -1126,7 +1211,7 @@ def verify_groups(result):
     for members in partitions:
         group_id = members[0].get('group')
         group = groups.get(group_id)
-        kind = members[0]['kind']
+        kind = 'invoice' if members[0]['kind'] == 'invoice' else 'screenshot'
         if (group is None or group_id in grouped or group['kind'] != kind
                 or group['sources'] != [entry['path'] for entry in members]
                 or group['record_count'] != sum(map(row_count, members))
@@ -1180,6 +1265,8 @@ def main():
         elif action is preview:
             command.add_argument('--parsed', type=Path, required=True)
             command.add_argument('--previous-workbook', type=Path, help='重跑时继承上一份工作簿的人工修改、备注和 Notes')
+            command.add_argument('--review-compatible', action='store_true',
+                                 help='生成现有 HTML 审核工作台支持的四表工作簿（仅适用于无非标准图片记录的批次）')
     args = parser.parse_args()
     args.run = args.run.resolve()
     try:
