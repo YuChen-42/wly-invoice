@@ -31,9 +31,14 @@
       <div class="welcome-card">
         <h2>打开本次整理结果</h2>
         <p id="welcome-text">选择「发票整理结果」目录，读取其中的发票工作簿和关联证据。</p>
-        <label id="output-hint" hidden>本次生成的工作簿
-          <input id="suggested-workbook" type="text" readonly>
-        </label>
+        <div id="output-hint" hidden>
+          <label for="suggested-directory">本次执行结果目录</label>
+          <div class="directory-path">
+            <input id="suggested-directory" type="text" readonly>
+            <button id="copy-directory" type="button">复制路径</button>
+          </div>
+          <small id="copy-status" role="status">首次授权时，可把路径粘贴到目录选择窗口。</small>
+        </div>
         <p id="welcome-error" class="error" role="alert" hidden></p>
         <button id="welcome-open" class="primary" type="button">打开结果目录</button>
       </div>
@@ -84,7 +89,10 @@
               <button id="reset" type="button">重置本条</button>
               <button id="skip" type="button">跳过</button>
               <button id="confirm" class="primary" type="button">确认并下一条</button>
-              <button id="export" class="primary" type="button" hidden>导出审核完成版 Excel</button>
+              <div class="export-action">
+                <button id="export" type="button" aria-describedby="export-help" disabled>导出审核完成版 Excel</button>
+                <small id="export-help">全部确认后可导出</small>
+              </div>
             </div>
           </footer>
         </section>

@@ -8,7 +8,6 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
@@ -106,12 +105,16 @@ class InvoiceWorkflowTest(unittest.TestCase):
         state = read_json(run / 'result.json')
         path = Path(state['output']) / '发票汇总.xlsx'
         old = path.read_bytes()
+        workbench = path.parent / '审核工作台'
+        template = SCRIPTS.parent / 'assets' / 'review-workbench'
+        self.assertEqual(
+            {file.relative_to(workbench): file.read_bytes() for file in workbench.rglob('*') if file.is_file()},
+            {file.relative_to(template): file.read_bytes() for file in template.rglob('*') if file.is_file()},
+        )
         result = finish(Namespace(run=run))
         self.assertEqual(verify(Namespace(run=run)), result)
         self.assertEqual(finish(Namespace(run=run)), result)
-        workbench = urlsplit(result['review_workbench'])
-        self.assertTrue(workbench.path.endswith('/review-workbench/index.html'))
-        self.assertEqual(parse_qs(workbench.fragment)['workbook'], [str(path)])
+        self.assertEqual(result['review_workbench'], (workbench / 'index.html').as_uri())
         self.assertEqual(path.read_bytes(), old)
         self.assertEqual((result['screenshot_rows'], result['invoice_rows']), (7, 4))
         self.assertEqual([result[name] for name in ('duplicate_screenshot_groups', 'duplicate_screenshot_records',
@@ -126,6 +129,22 @@ class InvoiceWorkflowTest(unittest.TestCase):
                           workbook.read('xl/worksheets/_rels/sheet2.xml.rels').decode())
             self.assertIn('duplicate%20%231.pdf', workbook.read('xl/worksheets/_rels/sheet3.xml.rels').decode())
         self.assert_originals_unchanged()
+
+    def test_finish_bundles_workbench_for_existing_review_workbook(self):
+        with patch('invoice.bundle_review_workbench'):
+            run = self.prepare_preview('existing')
+            existing = finish(Namespace(run=run))
+        workbook = Path(existing['workbook'])
+        original = workbook.read_bytes()
+        workbench = workbook.parent / '审核工作台'
+        self.assertNotIn('review_workbench', verify(Namespace(run=run)))
+        self.assertFalse(workbench.exists())
+
+        result = finish(Namespace(run=run))
+        self.assertEqual(result['review_workbench'], (workbench / 'index.html').as_uri())
+        self.assertTrue((workbench / 'assets/vendor/pdf-worker-source.js').is_file())
+        self.assertEqual(verify(Namespace(run=run)), result)
+        self.assertEqual(workbook.read_bytes(), original)
 
     def test_missing_duplicate_evidence_blocks_finish_without_touching_other_copies(self):
         run = self.prepare_preview('missing')

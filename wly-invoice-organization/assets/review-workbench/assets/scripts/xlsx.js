@@ -88,13 +88,31 @@ globalThis.ReviewWorkbook = (() => {
     return { type, value: type === "str" ? unescapeText(value) : value };
   }
 
+  function excelMoney(value) {
+    const normalized = Review.decimal(value);
+    if (!normalized) return null;
+    if (Review.validMoney(normalized)) return normalized;
+
+    // XlsxWriter serializes binary64 values with 16 significant digits.
+    // Accept a fractional tail only when that format reproduces it from a valid cent value.
+    const [integer, fraction = ""] = normalized.replace(/^-/, "").split(".");
+    if (integer.length > 13 || fraction.length < 3) return null;
+    const cents = BigInt(integer + fraction.slice(0, 2)) + (fraction[2] >= "5" ? 1n : 0n);
+    const digits = cents.toString().padStart(3, "0");
+    const sign = normalized.startsWith("-") ? "-" : "";
+    const candidate = Review.decimal(`${sign}${digits.slice(0, -2)}.${digits.slice(-2)}`);
+    return Review.validMoney(candidate) && Review.decimal(Number(candidate).toPrecision(16)) === normalized
+      ? candidate : null;
+  }
+
   function cellValue(cell, strings, label, money = false) {
     check(!cell || !child(cell, "f"), `「${label}」应为直接填入的值。`);
     const { type, value } = readCell(cell, strings);
     if (!value) return "";
     if (money) {
-      check(type === "n" && Review.validMoney(value), `「${label}」应为有效的 Excel 数值金额。`);
-      return Review.decimal(value);
+      const normalized = type === "n" ? excelMoney(value) : null;
+      check(normalized !== null, `「${label}」应为有效的 Excel 数值金额。`);
+      return normalized;
     }
     check(["s", "inlineStr", "str"].includes(type), `「${label}」应为 Excel 文本。`);
     return Review.textValue(value);

@@ -67,6 +67,10 @@ globalThis.ReviewStorage = (() => {
         const source = { ...context, fingerprint };
         settings.put(fingerprint, `fingerprint:${context.name}`);
         settings.put(source, `source:${fingerprint}`);
+        if (context.hint) {
+          settings.put(source, `location:${context.hint}`);
+          if (context.directory) settings.put(context.directory, `directory:${context.hint}`);
+        }
         settings.put(source, "last");
       });
     }

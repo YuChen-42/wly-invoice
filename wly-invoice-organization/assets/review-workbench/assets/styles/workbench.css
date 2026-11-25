@@ -125,12 +125,18 @@ main { flex: 1 1 auto; min-height: 0; overflow: auto; }
 }
 #action-message { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 #action-message[data-error="true"] { color: #9a342b; }
-.actions, .dialog-actions { display: flex; justify-content: flex-end; gap: 7px; margin-left: auto; }
+.actions, .dialog-actions { display: flex; align-items: center; justify-content: flex-end; gap: 7px; margin-left: auto; }
+.export-action { display: grid; justify-items: center; }
+.export-action small, #copy-status { color: var(--muted); font-size: 11px; }
 .welcome { display: grid; min-height: 100%; align-items: center; justify-items: center; padding: 24px; }
 .welcome-card { width: min(525px, 100%); padding: 25px; background: white; border: 1px solid var(--line); border-radius: 9px; }
 .welcome-card h2 { font-size: 19px; margin-bottom: 8px; }
 .welcome-card p, .welcome-card label { display: block; margin-bottom: 13px; }
 .welcome-card input { display: block; width: 100%; margin-top: 4px; }
+#output-hint { margin-bottom: 13px; }
+#output-hint label { margin-bottom: 4px; }
+.directory-path { display: flex; gap: 6px; margin-bottom: 3px; }
+.directory-path input { margin: 0; }
 dialog { width: min(450px, 90vw); border: 1px solid var(--line); border-radius: 8px; color: inherit; padding: 19px; }
 dialog::backdrop { background: #28374758; }
 dialog h2, dialog p { margin-bottom: 12px; }

@@ -58,8 +58,9 @@ def main(root):
             ]}
         elif path.endswith('.pdf'):
             classifications[ident] = {'kind': 'invoice'}
-            parsed[ident] = {'number': '00002' if path.startswith('01') else '00003',
-                             'items': ['文具', '办公耗材'], 'amount': '125.30'}
+            is_first = path.startswith('01')
+            parsed[ident] = {'number': '00002' if is_first else '00003',
+                             'items': ['文具', '办公耗材'], 'amount': '125.30' if is_first else '0.07'}
         else:
             classifications[ident] = {'kind': 'unclassified', 'reason': '测试待分类图片'}
     classification = run / 'classification.json'

@@ -11,13 +11,15 @@ import re
 import shutil
 import sys
 from tempfile import TemporaryDirectory
-from urllib.parse import unquote, urlencode
+from urllib.parse import unquote
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
 
 OUTPUT = '发票整理结果'
 WORKBOOK = '发票汇总.xlsx'
+REVIEW_WORKBENCH = '审核工作台'
+REVIEW_TEMPLATE = Path(__file__).resolve().parents[1] / 'assets' / 'review-workbench'
 PARSE_KINDS = frozenset({'screenshot', 'invoice'})
 EVIDENCE = {'screenshot': '图片截图', 'invoice': '标准发票', 'unclassified': '待分类'}
 IMAGES = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.tif', '.tiff',
@@ -429,10 +431,11 @@ def report(result):
 
     files, groups = result['files'], result['groups']
     workbook = Path(result['output']) / WORKBOOK
-    template = Path(__file__).resolve().parents[1] / 'assets' / 'review-workbench' / 'index.html'
+    workbench = workbook.parent / REVIEW_WORKBENCH / 'index.html'
     review = {}
-    if result['phase'] == 'final' and result.get('layout_version', 1) >= LAYOUT_VERSION:
-        review = {'review_workbench': template.as_uri() + '#' + urlencode({'workbook': str(workbook)})}
+    if (result['phase'] == 'final' and result.get('layout_version', 1) >= LAYOUT_VERSION
+            and workbench.is_file()):
+        review = {'review_workbench': workbench.as_uri()}
     return {
         'workbook': str(workbook),
         **review,
@@ -1011,6 +1014,16 @@ def verify_workbook(workbook, evidence_root, result):
                 verify_detail(archive_file, sheet, doc, rows, headers, kind, groups, expected[kind])
 
 
+def bundle_review_workbench(output):
+    target = output / REVIEW_WORKBENCH
+    if target.exists() or target.is_symlink():
+        return
+    with TemporaryDirectory(prefix='.审核工作台-', dir=output) as temp:
+        staged = Path(temp) / REVIEW_WORKBENCH
+        shutil.copytree(REVIEW_TEMPLATE, staged)
+        staged.rename(target)
+
+
 def preview(args):
     from workbook import LAYOUT_VERSION, write_workbook
 
@@ -1038,15 +1051,20 @@ def preview(args):
         result.update(groups=duplicate_groups(files), phase='preview', layout_version=LAYOUT_VERSION)
         write_workbook(staging / WORKBOOK, result)
         verify_workbook(staging / WORKBOOK, staging, result)
+        bundle_review_workbench(staging)
         staging.rename(output)
     save_json(target, result)
     return report(result)
 
 
 def finish(args):
+    from workbook import LAYOUT_VERSION
+
     target = args.run / 'result.json'
     result = read_json(target)
     verify_result(args.run, result)
+    if result.get('layout_version', 1) >= LAYOUT_VERSION:
+        bundle_review_workbench(Path(result['output']))
     if result['phase'] != 'final':
         result['phase'] = 'final'
         save_json(target, result)

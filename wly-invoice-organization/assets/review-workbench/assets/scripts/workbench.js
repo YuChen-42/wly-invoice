@@ -5,7 +5,7 @@
   const { states, pending, fields } = Review;
   const { defaultName } = ReviewFiles;
   const directorySupported = typeof window.showDirectoryPicker === "function";
-  const hint = new URLSearchParams(location.hash.slice(1)).get("workbook");
+  const hint = bundledWorkbookPath() || new URLSearchParams(location.hash.slice(1)).get("workbook");
   const opened = new Set();
   const pendingWrites = new Set();
   const failedDrafts = new Set();
@@ -14,10 +14,27 @@
     filename: $("preview-name"), pages: $("pages"), pageNumber: $("page-number"),
     previous: $("previous-page"), next: $("next-page"),
   });
-  let storage, data, savedDirectory, fallback;
+  let storage, data, knownDirectory, savedDirectory, fallback;
+  let pickerId = "wly-invoice-results";
   let selected = null;
   let filter = "all";
   let busy = true;
+  let reviewComplete = false;
+
+  function bundledWorkbookPath() {
+    const folder = new URL(".", location.href);
+    if (folder.protocol !== "file:" || !decodeURIComponent(folder.pathname).endsWith("/审核工作台/")) return null;
+    const workbook = new URL(`../${defaultName}`, folder);
+    const path = decodeURIComponent(workbook.pathname);
+    return workbook.hostname ? `//${workbook.hostname}${path}` : path.replace(/^\/(?=[a-z]:\/)/i, "");
+  }
+
+  function resultDirectory(path) {
+    const end = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+    if (end < 0) return "";
+    const directory = path.slice(0, end) || "/";
+    return /^(?:[a-z]:|[/\\]{2})/i.test(directory) ? directory.replaceAll("/", "\\") : directory;
+  }
 
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -51,7 +68,8 @@
   function setBusy(value) {
     busy = value;
     for (const id of ["choose-directory", "choose-workbook", "choose-evidence", "welcome-open",
-      "reset", "skip", "confirm", "export"]) $(id).disabled = value;
+      "reset", "skip", "confirm"]) $(id).disabled = value;
+    $("export").disabled = value || !reviewComplete;
     $("fields").inert = value;
     $("records").inert = value;
   }
@@ -167,10 +185,13 @@
     const totals = states.map(status => order.filter(record => record.draft.status === status).length);
     const count = order.length - totals[0];
     $("progress").textContent = `已确认 ${count} / ${order.length}`;
-    const complete = order.length > 0 && !totals[0];
-    $("completion").hidden = !complete;
-    $("export").hidden = !complete;
-    $("confirm").classList.toggle("primary", !complete);
+    reviewComplete = order.length > 0 && !totals[0];
+    $("completion").hidden = !reviewComplete;
+    $("export").disabled = busy || !reviewComplete;
+    $("export").classList.toggle("primary", reviewComplete);
+    $("export-help").hidden = reviewComplete;
+    $("export-help").textContent = order.length ? `还有 ${totals[0]} 条待确认` : "没有可审核的记录";
+    $("confirm").classList.toggle("primary", !reviewComplete);
     $("completion").textContent =
       `已完成 ${count} / ${order.length} · 核对无误 ${totals[1]} · 修改后确认 ${totals[2] + totals[4]} · 含无法确定项 ${totals[3] + totals[4]}`;
   }
@@ -305,6 +326,7 @@
     const byKey = new Map(order.map(record => [record.key, record]));
     if (data && data.release !== release) data.release();
     data = { bytes, context, fingerprint, release, groups, order, byKey };
+    if (context.directory) knownDirectory = context.directory;
     ReviewStorage.tabFingerprint(fingerprint);
     failedDrafts.clear();
     fallback = folder;
@@ -349,6 +371,8 @@
       return;
     }
     const directory = reuseSaved ? savedDirectory : null;
+    const options = { id: pickerId, mode: "read" };
+    if (knownDirectory) options.startIn = knownDirectory;
     // Invoke the picker or permission request within the click's user activation.
     const choosing = directory && !data
       ? directory.requestPermission({ mode: "read" }).then(permission => {
@@ -357,7 +381,7 @@
         if (permission !== "granted") throw new Error("目录授权未恢复。可重新选择结果目录，或通过选择 Excel 和证据文件夹导入。");
         return directory;
       })
-      : window.showDirectoryPicker({ id: "wly-invoice-results", mode: "read" });
+      : window.showDirectoryPicker(options);
     void doLoad(async () => {
       let handle;
       try {
@@ -375,6 +399,17 @@
 
   $("choose-directory").addEventListener("click", () => openDirectory(false));
   $("welcome-open").addEventListener("click", () => openDirectory(true));
+  $("copy-directory").addEventListener("click", async () => {
+    const input = $("suggested-directory");
+    try {
+      await navigator.clipboard.writeText(input.value);
+      $("copy-status").textContent = "目录路径已复制";
+    } catch {
+      input.focus();
+      input.select();
+      $("copy-status").textContent = "已选中目录路径，可以手动复制";
+    }
+  });
   $("choose-workbook").addEventListener("click", () => $("workbook-input").click());
   $("choose-evidence").addEventListener("click", () => $("evidence-input").click());
   $("workbook-input").addEventListener("change", event => {
@@ -464,6 +499,7 @@
   });
 
   $("export").addEventListener("click", () => {
+    if (busy || !reviewComplete) return;
     const directory = data.context.directory;
     const permission = ReviewFiles.ensureWrite(directory).catch(() => false);
     void doLoad(async () => {
@@ -500,9 +536,12 @@
 
   async function initialize() {
     setBusy(true);
-    if (hint) {
+    const directory = hint ? resultDirectory(hint) : "";
+    if (directory) {
       $("output-hint").hidden = false;
-      $("suggested-workbook").value = hint;
+      $("suggested-directory").value = directory;
+      $("suggested-directory").title = directory;
+      $("choose-directory").title = directory;
     }
     if (!directorySupported) {
       $("choose-directory").hidden = true;
@@ -511,10 +550,17 @@
     }
     try {
       storage = await ReviewStorage.connect();
+      if (directorySupported && hint) {
+        const key = await ReviewStorage.fingerprint(new TextEncoder().encode(hint));
+        pickerId = `wly-result-${key.slice(0, 20)}`;
+        knownDirectory = await storage.preference(`directory:${hint}`);
+      }
       const tab = ReviewStorage.tabFingerprint();
-      const context = await storage.preference(tab ? `source:${tab}` : "last");
-      if (!context || (hint && context.hint !== hint)) return;
+      let context = await storage.preference(tab ? `source:${tab}` : "last");
+      if (hint && context?.hint !== hint) context = await storage.preference(`location:${hint}`);
+      if (!context) return;
       if (context.kind === "directory") {
+        knownDirectory = context.directory;
         if (await context.directory.queryPermission({ mode: "read" }) !== "granted") {
           savedDirectory = context.directory;
           $("welcome-open").textContent = "重新授权结果目录";

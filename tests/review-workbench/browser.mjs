@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
 
 const root = await mkdtemp(join(tmpdir(), "wly-review-regression-"));
@@ -11,7 +11,8 @@ const workbook = execFileSync(process.env.WLY_PYTHON || "python",
   ["-B", "-X", "utf8", fileURLToPath(new URL("fixture.py", import.meta.url)), root],
   { encoding: "utf8" }).trim();
 const source = await readFile(workbook);
-const app = new URL("../../wly-invoice-organization/assets/review-workbench/index.html", import.meta.url).href;
+const bundle = join(dirname(workbook), "审核工作台");
+const app = pathToFileURL(join(bundle, "index.html")).href;
 const browser = await chromium.launch({ channel: process.env.WLY_BROWSER || "chrome" });
 const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, offline: true });
 const page = await context.newPage();
@@ -40,9 +41,29 @@ const reset = async value => {
   await page.locator("#reset").click();
   await page.locator('#reset-dialog button[value="' + value + '"]').click();
 };
+const pickerId = async target => {
+  await target.evaluate(() => {
+    window.showDirectoryPicker = async ({ id }) => {
+      window.observedPickerId = id;
+      throw new DOMException("Picker closed by test", "AbortError");
+    };
+  });
+  await target.locator("#choose-directory").click();
+  return target.evaluate(() => window.observedPickerId);
+};
 
 try {
   await page.goto(app);
+  assert.equal(await page.locator("#suggested-directory").inputValue(), dirname(workbook));
+  const initialPickerId = await pickerId(page);
+  assert.match(initialPickerId, /^wly-result-[a-f0-9]{20}$/);
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = async () => { throw new Error("Clipboard unavailable in test"); };
+  });
+  await page.locator("#copy-directory").click();
+  await textIs("#copy-status", "已选中目录路径");
+  assert.ok(await page.locator("#suggested-directory").evaluate(input =>
+    input.selectionStart === 0 && input.selectionEnd === input.value.length));
   const results = await page.evaluate(bytes => {
     const xlsx = new Uint8Array(bytes);
     const base = ReviewWorkbook.open(xlsx);
@@ -92,10 +113,25 @@ try {
     const remappedExport = ReviewWorkbook.open(ReviewWorkbook.exportCopy(movedBytes, remapped.records.reverse()));
     const clearing = base.records[2];
     clearing.draft = Review.update(clearing, Review.fields.invoice[2], "", true);
+    const tail = base.records[3];
+    const negativeTailWorkbook = fflate.unzipSync(xlsx);
+    edit(negativeTailWorkbook, sheet, doc => {
+      cell(doc, "H2").querySelector("v").textContent = "-6.899999999999999E-1";
+    });
+    const negativeTail = ReviewWorkbook.open(fflate.zipSync(negativeTailWorkbook));
     return {
       paths, rejected,
       remappedMerchant: remappedExport.records[0].draft.values.merchant,
       clearing: Review.confirm(clearing).status,
+      invoiceTail: { initial: tail.original.total, visible: tail.draft.values.total, state: Review.confirm(tail).status },
+      negativeTail: negativeTail.records[0].draft.values.paid,
+      tooPrecise: rejection(doc => {
+        cell(doc, "H2").querySelector("v").textContent = "0.071";
+      }),
+      invalidLarge: rejection(doc => {
+        cell(doc, "H2").querySelector("v").textContent = "10000000000000.01";
+      }),
+      acceptsManualTail: Review.validMoney("0.07000000000000001"),
       absolute: ReviewFiles.evidencePath("file:///C:/旧目录/发票整理结果/证据文件/中文%20%23.pdf", "发票整理结果"),
       old: rejection(doc => cell(doc, "N1").remove()),
       noValidation: rejection(doc => doc.querySelector('dataValidation[sqref^="N2"]').remove()),
@@ -118,6 +154,11 @@ try {
   assert.ok(results.rejected.every(Boolean));
   assert.equal(results.remappedMerchant, "验收店铺");
   assert.equal(results.clearing, "核对完成（存在无法确定项）");
+  assert.deepEqual(results.invoiceTail, { initial: "0.07", visible: "0.07", state: "核对无误" });
+  assert.equal(results.negativeTail, "-0.69");
+  assert.match(results.tooPrecise, /有效的 Excel 数值金额/);
+  assert.match(results.invalidLarge, /有效的 Excel 数值金额/);
+  assert.equal(results.acceptsManualTail, false);
   assert.deepEqual(results.absolute, ["证据文件", "中文 #.pdf"]);
   for (const key of ["old", "badStatus"]) assert.match(results[key], /人工审核情况/);
   for (const key of ["noValidation", "badValidation", "noCoverage"]) assert.match(results[key], /五选项下拉框/);
@@ -129,11 +170,24 @@ try {
 
   await chooseFolder();
   await textIs("#record-id", "IMG-001-01");
+  assert.ok(await page.locator("#export").isVisible());
+  assert.ok(await page.locator("#export").isDisabled());
+  assert.equal(await page.locator("#export-help").textContent(), "还有 4 条待确认");
   await page.locator("#preview-media img").waitFor();
   const otherTab = await context.newPage();
   await otherTab.goto(app);
   await otherTab.waitForFunction(() => document.querySelector("#welcome-error").textContent.includes("另一个标签页"));
   await otherTab.close();
+  const movedBundle = join(root, "另一个结果", "审核工作台");
+  await cp(bundle, movedBundle, { recursive: true });
+  const otherResult = await context.newPage();
+  await otherResult.goto(pathToFileURL(join(movedBundle, "index.html")).href);
+  await otherResult.waitForFunction(() => !document.querySelector("#welcome-open").disabled);
+  assert.ok(await otherResult.locator("#welcome").isVisible());
+  assert.equal(await otherResult.locator("#welcome-error").isVisible(), false);
+  assert.equal(await otherResult.locator("#suggested-directory").inputValue(), dirname(movedBundle));
+  assert.notEqual(await pickerId(otherResult), initialPickerId);
+  await otherResult.close();
   assert.equal(await page.locator(".sidebar").evaluate(node => node.offsetWidth), 280);
   assert.equal(await page.locator(".editor").evaluate(node => node.offsetHeight), 300);
   await page.setViewportSize({ width: 1280, height: 475 });
@@ -252,6 +306,8 @@ try {
   await field("items").fill("更新的项目\n第二行");
   await confirm("INV-003", "修改后确认");
   assert.ok(await page.locator("#export").isVisible());
+  assert.ok(await page.locator("#export").isEnabled());
+  assert.equal(await page.locator("#export-help").isVisible(), false);
   await page.locator('[data-filter="pending"]').click();
   assert.equal(await page.locator(".record").count(), 0);
   await page.locator('[data-filter="confirmed"]').click();
@@ -266,6 +322,9 @@ try {
   await reset("original");
   await page.locator('#original-dialog button[value="restore"]').click();
   await textIs("#record-state", "未审核");
+  assert.ok(await page.locator("#export").isVisible());
+  assert.ok(await page.locator("#export").isDisabled());
+  assert.equal(await page.locator("#export-help").textContent(), "还有 1 条待确认");
   assert.equal(await field("number").inputValue(), "00002");
   assert.equal(await field("total").inputValue(), "125.3");
   assert.equal(await flags().last().isChecked(), false);
@@ -273,6 +332,7 @@ try {
   await textIs("#action-message", "没有其他待核对");
   await reset("undo");
   await textIs("#record-state", "修改后确认（存在无法确定项）");
+  assert.ok(await page.locator("#export").isEnabled());
   assert.equal(await field("number").inputValue(), "000007");
   assert.equal(await field("total").inputValue(), "");
   assert.ok(await flags().last().isChecked());
