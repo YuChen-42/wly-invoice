@@ -12,6 +12,8 @@ from xlsxwriter.utility import xl_col_to_name, xl_rowcol_to_cell
 
 import xlsxwriter
 
+from business import BUSINESS_TYPE, BUSINESS_TYPES, IMAGE_KINDS, UNDECIDED
+
 
 SCREEN = ('记录编号', '来源文件编号', '平台名称', '订单拆分状态', '实际支付金额',
           '金额识别状态', '替票状态', '是否重复', '重复组编号', '重复处理结果',
@@ -25,11 +27,13 @@ INVOICE_BASELINE = '初始是否为替票'
 INVOICE_SOURCE = '来源匹配键'
 INVOICE_SUMMARY_LAYOUT = 5
 UNCLASSIFIED = ('来源文件编号', '原始文件名', '文件格式', '文件大小', '分类状态', '异常原因', '源文件')
-SHEET_NAMES = ('统计总览', '截图订单明细', '标准发票明细', '待分类文件')
+SHEET_NAMES = ('统计总览', '截图订单明细', '标准发票明细', '待分类文件', '非标准图片明细')
+DETAIL_SHEETS = {'screenshot': SHEET_NAMES[1], 'invoice': SHEET_NAMES[2], 'nonstandard': SHEET_NAMES[4]}
+IMAGE_TABLES = {'screenshot': 'ScreenshotRows', 'nonstandard': 'NonstandardRows'}
 MANUAL_LAYOUT = 6
 REVIEW_LAYOUT = 7
 REVIEW_V1_2_LAYOUT = 8
-LAYOUT_VERSION = REVIEW_V1_2_LAYOUT
+BUSINESS_LAYOUT = 9
 INCLUDE = '是否计入'
 REPEAT = '重复标识'
 REMARK = '备注'
@@ -38,17 +42,18 @@ CHECKBOX_INDEX = '控件序号'
 REVIEW = '人工审核情况'
 REVIEW_STATES_V1_1 = ('未审核', '核对无误', '修改后确认', '核对完成（存在无法确定项）', '修改后确认（存在无法确定项）')
 REVIEW_STATES = (*REVIEW_STATES_V1_1, '审核不通过')
-SCREEN_VISIBLE = (INCLUDE, *SCREEN_ORDER_NAMES, *SCREEN[:7], REPEAT, REMARK, '源文件')
-INVOICE_VISIBLE = (INCLUDE, *INVOICE[:5], INVOICE_CHECKBOX, REPEAT, REMARK, '源文件')
+SCREEN_VISIBLE = (INCLUDE, *SCREEN_ORDER_NAMES, BUSINESS_TYPE, *SCREEN[:7], REPEAT, REMARK, '源文件')
+INVOICE_VISIBLE = (INCLUDE, *INVOICE[:3], BUSINESS_TYPE, *INVOICE[3:5], INVOICE_CHECKBOX, REPEAT, REMARK, '源文件')
 SCREEN_BASELINES = {INCLUDE: '初始是否计入', '店铺名称': '初始店铺', '商品名称': '初始商品',
                     '平台名称': '初始平台', '实际支付金额': '初始金额', '替票状态': '初始替票状态',
-                    REMARK: '初始备注'}
+                    REMARK: '初始备注', BUSINESS_TYPE: '初始业务类型'}
 INVOICE_BASELINES = {INCLUDE: '初始是否计入', '发票号码': '初始号码', '项目名称': '初始项目',
-                     '价税合计（小写）': '初始合计', INVOICE_CHECKBOX: INVOICE_BASELINE, REMARK: '初始备注'}
-SCREEN_HEADERS = (*SCREEN_VISIBLE, REVIEW, *SCREEN_BASELINES.values(), ROW_KEY, CHECKBOX_INDEX,
+                     '价税合计（小写）': '初始合计', INVOICE_CHECKBOX: INVOICE_BASELINE, REMARK: '初始备注',
+                     BUSINESS_TYPE: '初始业务类型'}
+SCREEN_HEADERS = (*SCREEN_VISIBLE, *SCREEN_BASELINES.values(), ROW_KEY, CHECKBOX_INDEX,
                   '拆分来源计数', '待识别来源计数')
-INVOICE_HEADERS = (*INVOICE_VISIBLE, REVIEW, *INVOICE_BASELINES.values(), ROW_KEY, CHECKBOX_INDEX)
-EDITABLE = {'screenshot': SCREEN_BASELINES, 'invoice': INVOICE_BASELINES}
+INVOICE_HEADERS = (*INVOICE_VISIBLE, *INVOICE_BASELINES.values(), ROW_KEY, CHECKBOX_INDEX)
+EDITABLE = dict.fromkeys(IMAGE_KINDS, SCREEN_BASELINES) | {'invoice': INVOICE_BASELINES}
 REVIEW_FIELDS = {
     'screenshot': {'merchant': '店铺名称', 'products': '商品名称', 'paid': '实际支付金额'},
     'invoice': {'number': '发票号码', 'items': '项目名称', 'total': '价税合计（小写）'},
@@ -147,7 +152,7 @@ def number(value):
 
 def file_flags(entry):
     kind = entry.get('kind')
-    return (kind == 'unclassified', kind == 'screenshot' and entry.get('parse_failed', False),
+    return (kind == 'unclassified', kind in IMAGE_KINDS and entry.get('parse_failed', False),
             kind == 'invoice' and entry.get('parse_failed', False),
             entry.get('unsupported', entry.get('issue') == '不支持的文件类型'),
             entry.get('copy_failed', any(issue.startswith('证据复制失败:') for issue in entry['issues'])))
@@ -165,11 +170,34 @@ def screenshot_id(entry, index):
     return f"{source_id}-{index if entry['orders'] else 0:02}"
 
 
-def screenshot_headers(layout_version):
-    if layout_version >= REVIEW_LAYOUT:
-        return SCREEN_HEADERS
+def record_id(entry, index):
+    if entry['kind'] == 'nonstandard':
+        return f"NSR-{entry['first_record'] + index - 1:03}"
+    return screenshot_id(entry, index) if entry['kind'] == 'screenshot' else invoice_id(entry)
+
+
+def is_business_layout(result):
+    version = result.get('layout_version', 1)
+    # Both branches wrote version 8. Only the four-sheet generator saved evidence_dir.
+    return version >= BUSINESS_LAYOUT or (version == REVIEW_V1_2_LAYOUT and 'evidence_dir' not in result)
+
+
+def review_states(layout_version):
+    return REVIEW_STATES_V1_1 if layout_version == REVIEW_LAYOUT else REVIEW_STATES
+
+
+def manual_headers(headers, visible, baselines, layout_version, business_layout):
+    if business_layout:
+        return headers
+    width = len(visible)
+    review = (REVIEW,) if layout_version >= REVIEW_LAYOUT else ()
+    return (*[header for header in visible if header != BUSINESS_TYPE], *review,
+            *[header for header in headers[width:] if header != baselines[BUSINESS_TYPE]])
+
+
+def screenshot_headers(layout_version, business_layout=False):
     if layout_version >= MANUAL_LAYOUT:
-        return tuple(header for header in SCREEN_HEADERS if header != REVIEW)
+        return manual_headers(SCREEN_HEADERS, SCREEN_VISIBLE, SCREEN_BASELINES, layout_version, business_layout)
     if layout_version >= 4:
         return SCREEN_ORDER_NAMES + SCREEN
     return SCREEN[:12] + SCREEN_ORDER_NAMES + SCREEN[12:] if layout_version >= 3 else SCREEN
@@ -185,11 +213,9 @@ def invoice_id(entry):
     return entry['id'].replace('SRC-', 'INV-')
 
 
-def invoice_headers(layout_version):
-    if layout_version >= REVIEW_LAYOUT:
-        return INVOICE_HEADERS
+def invoice_headers(layout_version, business_layout=False):
     if layout_version >= MANUAL_LAYOUT:
-        return tuple(header for header in INVOICE_HEADERS if header != REVIEW)
+        return manual_headers(INVOICE_HEADERS, INVOICE_VISIBLE, INVOICE_BASELINES, layout_version, business_layout)
     if layout_version < INVOICE_SUMMARY_LAYOUT:
         return INVOICE
     return (*INVOICE[:5], INVOICE_CHECKBOX, *INVOICE[5:8], '统计计入', *INVOICE[8:12],
@@ -227,25 +253,31 @@ def repeat_label(entry, groups):
         edits = entry.get('edits', {}).get('1', {}).get('values', {})
         if not edits.get('发票号码', entry['number']):
             return '待判断'
-    if entry['kind'] == 'screenshot' and not entry.get('sha256'):
+    if entry['kind'] in IMAGE_KINDS and not entry.get('sha256'):
         return '待判断'
     return '非重复'
 
 
 def detail_data(entry, index, order, key, groups):
     kind = entry['kind']
-    if kind == 'screenshot':
+    if kind in IMAGE_KINDS:
         merchant, products = screenshot_order_names(order)
         paid = number(order['amount']) if order else None
-        data = {INCLUDE: True, '店铺名称': merchant, '商品名称': products,
-                '记录编号': screenshot_id(entry, index), '来源文件编号': entry['id'].replace('SRC-', 'IMG-'),
+        source_id = entry['id'] if kind == 'nonstandard' else entry['id'].replace('SRC-', 'IMG-')
+        data = {INCLUDE: kind == 'screenshot', '店铺名称': merchant, '商品名称': products,
+                '记录编号': record_id(entry, index), '来源文件编号': source_id,
                 '平台名称': entry['platform'], '订单拆分状态': '正常' if order else '待人工拆分',
                 '实际支付金额': paid, '替票状态': STATES[0] if order else None}
+        classification = (order or {}).get('business_type', entry.get('business_type', UNDECIDED))
+        remark = (order or {}).get('remark')
     else:
         data = {INCLUDE: True, '记录编号': invoice_id(entry), '发票号码': entry['number'],
                 '项目名称': '\n'.join(entry['items'] or ()) or None, '价税合计（小写）': number(entry['amount']),
                 INVOICE_CHECKBOX: '替票' in PurePosixPath(entry['path']).name}
-    data.update({REPEAT: repeat_label(entry, groups), REMARK: None, ROW_KEY: key, REVIEW: REVIEW_STATES[0]})
+        classification = entry.get('business_type', UNDECIDED)
+        remark = None
+    data.update({REPEAT: repeat_label(entry, groups), REMARK: remark, BUSINESS_TYPE: classification,
+                 ROW_KEY: key, REVIEW: REVIEW_STATES[0]})
     for field, baseline in EDITABLE[kind].items():
         data[baseline] = data[field]
     edit = entry.get('edits', {}).get(str(index), {})
@@ -259,6 +291,8 @@ def canonical_data(result):
     """Normalize the parsed Skill results once for both renderers."""
     groups = {group['id']: group for group in result['groups']}
     records = {kind: [] for kind in REVIEW_FIELDS}
+    if is_business_layout(result):
+        records['nonstandard'] = []
     sources = {}
     for entry in result['files']:
         kind = entry.get('kind')
@@ -272,7 +306,7 @@ def canonical_data(result):
         for index, order, key in detail_records(entry):
             cells = detail_data(entry, index, order, key, groups)
             # Apply the cell character limit to the shared values before rendering.
-            for header in REVIEW_FIELDS[kind].values():
+            for header in REVIEW_FIELDS['screenshot' if kind in IMAGE_KINDS else kind].values():
                 for name in (header, EDITABLE[kind][header]):
                     if isinstance(cells[name], str):
                         cells[name] = cells[name][:32767]
@@ -349,21 +383,22 @@ def detail_formulas(kind):
     if kind == 'invoice':
         return {'解析状态': '=IF([@[记录编号]]="","",IF(OR([@[发票号码]]="",[@[项目名称]]="",'
                 'NOT(ISNUMBER([@[价税合计（小写）]]))),"待人工核实","正常"))'}
+    table = IMAGE_TABLES[kind]
     return {
         '金额识别状态': '=IF([@[记录编号]]="","",IF([@[订单拆分状态]]="待人工拆分","不适用",'
             'IF(NOT(ISNUMBER([@[实际支付金额]])),"待人工核实",'
             'IF(NOT(ISNUMBER([@[初始金额]])),"人工已补齐",'
             'IF([@[实际支付金额]]=[@[初始金额]],"识别正常","人工已修正")))))',
         '拆分来源计数': '=IF(OR([@[来源文件编号]]="",[@[订单拆分状态]]<>"待人工拆分"),0,'
-            '1/COUNTIFS(ScreenshotRows[来源文件编号],[@[来源文件编号]],'
-            'ScreenshotRows[订单拆分状态],"待人工拆分"))',
+            f'1/COUNTIFS({table}[来源文件编号],[@[来源文件编号]],'
+            f'{table}[订单拆分状态],"待人工拆分"))',
         '待识别来源计数': '=IF(OR([@[来源文件编号]]="",[@[平台名称]]<>"待识别平台"),0,'
-            '1/COUNTIFS(ScreenshotRows[来源文件编号],[@[来源文件编号]],'
-            'ScreenshotRows[平台名称],"待识别平台"))',
+            f'1/COUNTIFS({table}[来源文件编号],[@[来源文件编号]],'
+            f'{table}[平台名称],"待识别平台"))',
     }
 
 
-def detail_conditions(ws, kind, cols, boxes, width, end, fs):
+def detail_conditions(ws, kind, cols, boxes, width, end, fs, layout_version):
     def ref(name):
         return f'${xl_col_to_name(cols[name])}2'
 
@@ -374,6 +409,8 @@ def detail_conditions(ws, kind, cols, boxes, width, end, fs):
 
     record = ref('记录编号')
     for field, baseline in EDITABLE[kind].items():
+        if field not in cols:
+            continue
         value, original = ref(field), ref(baseline)
         if field in ('实际支付金额', '价税合计（小写）'):
             changed = f'OR(ISNUMBER({value})<>ISNUMBER({original}),{value}<>{original})'
@@ -385,7 +422,7 @@ def detail_conditions(ws, kind, cols, boxes, width, end, fs):
     duplicate = cols[REPEAT]
     for prefix, length, style in [('重复冲突 ', 5, 'conflict'), ('重复组 ', 4, 'duplicate')]:
         condition(duplicate, duplicate, f'=LEFT({ref(REPEAT)},{length})="{prefix}"', style, True)
-    if kind == 'screenshot':
+    if kind in IMAGE_KINDS:
         substitution = cols['替票状态']
         for state, style in zip(STATES, ('substitution_needed', 'substitution_pending', 'substitution_unneeded')):
             condition(substitution, substitution, f'={ref("替票状态")}="{state}"', style, True)
@@ -395,7 +432,8 @@ def detail_conditions(ws, kind, cols, boxes, width, end, fs):
         condition(col, col, excluded, 'checkbox_excluded', True)
     evidence = cols['源文件']
     condition(0, evidence - 1, excluded, 'excluded_text', True)
-    condition(cols[REVIEW], width - 1, excluded, 'excluded_text', True)
+    if evidence + 1 < width:
+        condition(evidence + 1, width - 1, excluded, 'excluded_text', True)
     # Keep the evidence link blue and underlined in an excluded row.
     condition(evidence, evidence, excluded, 'excluded', True)
     for name in boxes:
@@ -403,18 +441,19 @@ def detail_conditions(ws, kind, cols, boxes, width, end, fs):
         condition(col, col, f'=AND({record}<>"",MOD(ROW(),2)=0)', 'checkbox_band')
     review_field = '解析状态' if kind == 'invoice' else '金额识别状态'
     condition(cols[review_field], cols[review_field], f'={ref(review_field)}="待人工核实"', 'review')
-    if kind == 'screenshot':
+    if kind in IMAGE_KINDS:
         split, substitution = cols['订单拆分状态'], cols['替票状态']
         condition(split, split, f'={ref("订单拆分状态")}="待人工拆分"', 'issue')
         ws.data_validation(1, substitution, end, substitution, {
             'validate': 'list', 'source': list(STATES), 'ignore_blank': True,
             'error_title': '请选择一个替票状态', 'error_message': '请使用下拉列表中的选项，或留空。',
         })
-    review = cols[REVIEW]
-    ws.data_validation(1, review, end, review, {
-        'validate': 'list', 'source': list(REVIEW_STATES), 'ignore_blank': False,
-        'error_title': '请选择人工审核情况', 'error_message': '请使用下拉列表中的六个选项。',
-    })
+    for field, choices in ((BUSINESS_TYPE, BUSINESS_TYPES), (REVIEW, review_states(layout_version))):
+        if field in cols:
+            ws.data_validation(1, cols[field], end, cols[field], {
+                'validate': 'list', 'source': list(choices), 'ignore_blank': False,
+                'error_title': f'请选择{field}', 'error_message': '请使用下拉列表中的选项。',
+            })
 
 
 def detail_notes(ws, row, entry, index, order, data, cols):
@@ -422,7 +461,7 @@ def detail_notes(ws, row, entry, index, order, data, cols):
     saved = edit.get('notes', {})
     notes = {name: [comment['text']] for name, comment in saved.items() if name in cols}
     for name in edit.get('values', {}):
-        if name not in notes and data[name] != edit['baselines'][name]:
+        if name in cols and name not in notes and data[name] != edit['baselines'][name]:
             notes[name] = [f'已保留用户对「{name}」的修改。']
     if order and order['amount'] is None and order['reason']:
         existing = notes.setdefault('实际支付金额', [])
@@ -445,14 +484,18 @@ def checkbox_value_column(field):
     return f'{field}控件值'
 
 
-def business_sheet(ws, records, fs, kind):
-    if kind == 'screenshot':
-        headers, widths, table = SCREEN_HEADERS, (12, 28, 44, 17, 16, 16, 18, 17, 18, 15, 22, 33, 34, 36), 'ScreenshotRows'
+def business_sheet(ws, records, fs, kind, layout_version, business_layout):
+    if kind in IMAGE_KINDS:
+        headers, table = screenshot_headers(layout_version, business_layout), IMAGE_TABLES[kind]
+        widths = ((12, 28, 44, 18, 17, 16, 16, 18, 17, 18, 15, 22, 33, 34) if business_layout
+                  else (12, 28, 44, 17, 16, 16, 18, 17, 18, 15, 22, 33, 34, 36))
         styles = {name: 'items' for name in (*SCREEN_ORDER_NAMES, REMARK)}
         styles['实际支付金额'] = 'money'
         wrap = (*SCREEN_ORDER_NAMES, REMARK)
     else:
-        headers, widths, table = INVOICE_HEADERS, (12, 17, 26, 45, 22, 17, 15, 22, 36, 42, 36), 'InvoiceRows'
+        headers, table = invoice_headers(layout_version, business_layout), 'InvoiceRows'
+        widths = ((12, 17, 26, 45, 18, 22, 17, 15, 22, 36, 42) if business_layout
+                  else (12, 17, 26, 45, 22, 17, 15, 22, 36, 42, 36))
         styles = {'项目名称': 'items', '价税合计（小写）': 'money', REMARK: 'items'}
         wrap = ('项目名称', REMARK)
     boxes = checkbox_fields(kind)
@@ -470,20 +513,21 @@ def business_sheet(ws, records, fs, kind):
         ws.write_string(0, col, checkbox_value_column(field))
     ws.set_column(len(headers), max(storage.values()), None, None, {'hidden': True})
     detail_sheet(ws, headers, widths, records, table, 1, fs, formulas, styles)
-    detail_conditions(ws, kind, cols, boxes, len(widths), max(1, min(len(records) + 1000, 1048575)), fs)
+    detail_conditions(ws, kind, cols, boxes, len(widths), max(1, min(len(records) + 1000, 1048575)), fs, layout_version)
 
-    if kind == 'screenshot':
+    if kind in IMAGE_KINDS:
         splits = Counter(record['entry']['id'] for record in records if not record['order'])
         unknown = Counter(record['entry']['id'] for record in records if record['cells']['平台名称'] == '待识别平台')
 
-    review_columns = {**REVIEW_FIELDS[kind], 'status': REVIEW, 'id': '记录编号'}
+    review_columns = {**REVIEW_FIELDS[kind], 'status': REVIEW, 'id': '记录编号'} if REVIEW in cols else {}
     for row, record in enumerate(records, 1):
         entry, index, order, data = (record[name] for name in ('entry', 'index', 'order', 'cells'))
-        record['excel'] = {
-            'sheet': ws.name, 'row': row + 1,
-            'cells': {field: xl_rowcol_to_cell(row, cols[header]) for field, header in review_columns.items()},
-        }
-        if kind == 'screenshot':
+        if review_columns:
+            record['excel'] = {
+                'sheet': ws.name, 'row': row + 1,
+                'cells': {field: xl_rowcol_to_cell(row, cols[header]) for field, header in review_columns.items()},
+            }
+        if kind in IMAGE_KINDS:
             value = data['实际支付金额']
             initial = data['初始金额']
             status = ('不适用' if not order else '待人工核实' if not isinstance(value, (float, int)) else
@@ -548,7 +592,11 @@ DASHBOARD_GAP_FORMULA = '=MAX(0,H18-R16)'
 DASHBOARD_FILE_POSITIONS = (((12, 17), 30), ((0, 5), 34), ((0, 5), 35), ((12, 17), 32), ((12, 17), 33))
 
 
-def verify_dashboard(formulas, rows, files):
+def dashboard_file_label(key, label, modern):
+    return '解析失败图片数量' if modern and key == 'parse_failed_screenshots' else label
+
+
+def verify_dashboard(formulas, rows, files, modern=False):
     cards = [
         ('A', '全部金额', DASHBOARD_TOTAL_FORMULA),
         ('F', '待补替票金额', DASHBOARD_GAP_FORMULA),
@@ -564,14 +612,28 @@ def verify_dashboard(formulas, rows, files):
     ] for row in range(start, stop)}
     if not (required | {'A37'}) <= formulas.keys():
         raise ValueError('总览统计公式缺失')
+    if modern:
+        image_stats = ('H13', 'H14', 'H15', 'H16', 'H17', 'H18', 'H19', 'H23', 'H24',
+                       'F28', 'F29', 'F30', 'F31', 'L33', 'R28')
+        if any(table + '[' not in formulas[cell] for cell in image_stats for table in IMAGE_TABLES.values()):
+            raise ValueError('总览遗漏图片明细表的统计公式')
     counts = file_counts(files)
     for (key, label), ((first, last), row) in zip(FILE_METRICS, DASHBOARD_FILE_POSITIONS):
+        label = dashboard_file_label(key, label, modern)
         cells = rows.get(str(row), {})
         if cells.get(xl_col_to_name(first)) != label or cells.get(xl_col_to_name(last)) != str(counts[key]):
             raise ValueError(f'总览统计与文件结果不符: {label}')
 
 
 def summary_sheet(ws, result, orders, invoices, fs):
+    modern = is_business_layout(result)
+
+    def image_formula(expression):
+        if modern:
+            return '=' + '+'.join(expression.replace(IMAGE_TABLES['screenshot'], table)
+                                  for table in IMAGE_TABLES.values())
+        return '=' + expression
+
     ws.hide_gridlines(2)
     # Wider numeric columns serve the two- and three-panel rows.
     for col, width in enumerate((38, 38, 38, 38, 44, 96, 36, 96, 16, 16, 32, 96,
@@ -634,15 +696,16 @@ def summary_sheet(ws, result, orders, invoices, fs):
     no_need = [record for record in selected_orders if record['替票状态'] == STATES[2]]
 
     band(12, screen_panel, '图片订单统计')
-    metric(13, screen_panel, '图片订单总数', f'=COUNTIFS({screen_valid})', len(selected_orders))
+    metric(13, screen_panel, '图片订单总数', image_formula(f'COUNTIFS({screen_valid})'), len(selected_orders))
     for row, state in enumerate((*STATES, ''), 14):
-        metric(row, screen_panel, f'{state or "未选择"}数量', f'=COUNTIFS({screen_valid},{screen_status},"{state}")',
+        formula = image_formula(f'COUNTIFS({screen_valid},{screen_status},"{state}")')
+        metric(row, screen_panel, f'{state or "未选择"}数量', formula,
                sum((record['替票状态'] or '') == state for record in selected_orders))
     need_total = total(needs, screenshot_amount)
     no_need_total = total(no_need, screenshot_amount)
-    metric(18, screen_panel, '需要替票金额', f'=SUMIFS({screen_paid},{screen_valid},{screen_status},"需要替票")',
+    metric(18, screen_panel, '需要替票金额', image_formula(f'SUMIFS({screen_paid},{screen_valid},{screen_status},"需要替票")'),
            need_total, money=True)
-    metric(19, screen_panel, '无需替票金额', f'=SUMIFS({screen_paid},{screen_valid},{screen_status},"无需替票")',
+    metric(19, screen_panel, '无需替票金额', image_formula(f'SUMIFS({screen_paid},{screen_valid},{screen_status},"无需替票")'),
            no_need_total, money=True)
 
     band(12, invoice_panel, '标准发票统计')
@@ -682,14 +745,17 @@ def summary_sheet(ws, result, orders, invoices, fs):
 
     band(21, full, '未计入数据')
     for columns, rows, table, label, field in [
-        (screen_panel, orders, 'ScreenshotRows', '截图订单', screenshot_amount),
+        (screen_panel, orders, 'ScreenshotRows', '图片订单' if modern else '截图订单', screenshot_amount),
         (invoice_panel, invoices, 'InvoiceRows', '标准发票', invoice_amount),
     ]:
         criteria = f'{table}[是否计入],FALSE,{table}[记录编号],"<>"'
         excluded = [record for record in rows if record[INCLUDE] is False]
         band(22, columns, f'未计入{label}', 'excluded_section')
-        metric(23, columns, '数量', f'=COUNTIFS({criteria})', len(excluded), excluded=True)
-        metric(24, columns, '金额', f'=SUMIFS({table}[{field}],{criteria})', total(excluded, field),
+        metric(23, columns, '数量', image_formula(f'COUNTIFS({criteria})') if table == 'ScreenshotRows'
+               else f'=COUNTIFS({criteria})', len(excluded), excluded=True)
+        expression = f'SUMIFS({table}[{field}],{criteria})'
+        metric(24, columns, '金额', image_formula(expression) if table == 'ScreenshotRows' else '=' + expression,
+               total(excluded, field),
                money=True, excluded=True)
 
     band(26, full, '数据质量与异常')
@@ -697,13 +763,14 @@ def summary_sheet(ws, result, orders, invoices, fs):
         band(27, columns, label, 'subsection')
     review_amount = 'ScreenshotRows[金额识别状态],"待人工核实"'
     missing = sum(record['金额识别状态'] == '待人工核实' for record in orders)
-    metric(28, parse_panel, '金额待核实数量', f'=COUNTIF({review_amount})', missing)
+    metric(28, parse_panel, '金额待核实数量', image_formula(f'COUNTIF({review_amount})'), missing)
     metric(29, parse_panel, '需要替票但金额待补齐数量',
-           f'=COUNTIFS({screen_valid},{screen_status},"需要替票",{review_amount})',
+           image_formula(f'COUNTIFS({screen_valid},{screen_status},"需要替票",{review_amount})'),
            sum(record['金额识别状态'] == '待人工核实' for record in needs))
-    metric(30, parse_panel, '截图待人工拆分数量', '=ROUND(SUM(ScreenshotRows[拆分来源计数]),0)',
+    media = '图片' if modern else '截图'
+    metric(30, parse_panel, f'{media}待人工拆分数量', image_formula('ROUND(SUM(ScreenshotRows[拆分来源计数]),0)'),
            round(sum(record['拆分来源计数'] for record in orders)))
-    metric(31, parse_panel, '平台待识别来源截图数量', '=ROUND(SUM(ScreenshotRows[待识别来源计数]),0)',
+    metric(31, parse_panel, f'平台待识别来源{media}数量', image_formula('ROUND(SUM(ScreenshotRows[待识别来源计数]),0)'),
            round(sum(record['待识别来源计数'] for record in orders)))
     invoice_issues = sum(record['解析状态'] == '待人工核实' for record in invoices)
     metric(32, parse_panel, '发票解析异常数量', '=COUNTIF(InvoiceRows[解析状态],"待人工核实")', invoice_issues)
@@ -715,16 +782,16 @@ def summary_sheet(ws, result, orders, invoices, fs):
         ws.write_number(row, 20, int(bool(group['conflict_reasons'])))
     last_group = max(1, len(groups))
     kinds, records, conflict_cells = (f'${col}$1:${col}${last_group}' for col in ('S', 'T', 'U'))
-    for row, kind, label in [(28, 'screenshot', '截图'), (30, 'invoice', '发票')]:
+    for row, kind, label in [(28, 'screenshot', media), (30, 'invoice', '发票')]:
         matching = [group for group in groups if group['kind'] == kind]
         metric(row, repeat_panel, f'重复{label}组数', f'=COUNTIF({kinds},"{kind}")', len(matching))
         metric(row + 1, repeat_panel, f'重复{label}记录数', f'=SUMIF({kinds},"{kind}",{records})',
                sum(group['record_count'] for group in matching))
     metric(32, repeat_panel, '冲突待核实组数', f'=SUM({conflict_cells})', conflicts)
     metric(33, repeat_panel, '待判断重复记录数',
-           '=COUNTIF(ScreenshotRows[重复标识],"待判断")+COUNTIF(InvoiceRows[重复标识],"待判断")',
+           image_formula('COUNTIF(ScreenshotRows[重复标识],"待判断")') + '+COUNTIF(InvoiceRows[重复标识],"待判断")',
            sum(record[REPEAT] == '待判断' for record in (*orders, *invoices)))
-    metric(28, file_panel, '截图订单表内行数', '=COUNTIF(ScreenshotRows[记录编号],"<>")', len(orders))
+    metric(28, file_panel, f'{media}订单表内行数', image_formula('COUNTIF(ScreenshotRows[记录编号],"<>")'), len(orders))
     metric(29, file_panel, '标准发票记录数', '=COUNTIF(InvoiceRows[记录编号],"<>")', len(invoices))
 
     files = result['files']
@@ -738,11 +805,12 @@ def summary_sheet(ws, result, orders, invoices, fs):
            sum(not entry.get('evidence') for entry in files))
     counts = file_counts(files)
     for index, ((key, label), (columns, row)) in enumerate(zip(FILE_METRICS, DASHBOARD_FILE_POSITIONS)):
+        label = dashboard_file_label(key, label, modern)
         col = xl_col_to_name(22 + index)
         metric(row, columns, label, f'=SUM(${col}$1:${col}${last_file})', counts[key])
 
     ws.merge_range('A37:R37', '', fs['hint'])
-    incomplete = '存在未确认状态、缺失金额或待拆分截图。请核对总览和明细。'
+    incomplete = f'存在未确认状态、缺失金额或待拆分{media}。请核对总览和明细。'
     ready = '总览金额随明细的勾选、状态与金额更新。'
     unresolved = sum(record['替票状态'] in (None, '待确认') for record in selected_orders)
     ws.write_formula('A37', f'=IF(OR(H15>0,H17>0,R19>0,F28>0,F30>0),"{incomplete}","{ready}")', fs['hint'],
@@ -791,15 +859,21 @@ def write_checkbox_forms(template, path):
 def render_workbook(canonical, temp_dir):
     result = canonical['result']
     files = result['files']
+    layout_version = result['layout_version']
+    business_layout = is_business_layout(result)
     output = BytesIO()
     with TemporaryFile(dir=temp_dir) as template:
         with xlsxwriter.Workbook(template, {'strings_to_formulas': False, 'strings_to_urls': False}) as book:
             book.set_calc_mode('auto')
             fs = formats(book)
-            summary, screenshot, invoice, unclassified = (book.add_worksheet(name) for name in SHEET_NAMES)
-            orders, invoices = (business_sheet(ws, canonical['records'][kind], fs, kind)
+            summary, screenshot, invoice, unclassified = (book.add_worksheet(name) for name in SHEET_NAMES[:4])
+            orders, invoices = (business_sheet(ws, canonical['records'][kind], fs, kind, layout_version, business_layout)
                                 for ws, kind in ((screenshot, 'screenshot'), (invoice, 'invoice')))
             unclassified_sheet(unclassified, [entry for entry in files if entry.get('kind') == 'unclassified'], fs)
+            if business_layout:
+                kind = 'nonstandard'
+                sheet = book.add_worksheet(DETAIL_SHEETS[kind])
+                orders.extend(business_sheet(sheet, canonical['records'][kind], fs, kind, layout_version, business_layout))
             summary_sheet(summary, result, orders, invoices, fs)
             summary.activate()
         write_checkbox_forms(template, output)
