@@ -34,7 +34,9 @@ try {
     Check ($orders.Range('O1').EntireColumn.Hidden -and $invoices.Range('L1').EntireColumn.Hidden) 'Baseline columns are visible'
     Check ($invoices.Range('C2').Value2 -is [string] -and $invoices.Range('C2').Value2 -ceq '000007') 'Invoice number lost its text format'
     Check ($invoices.Range('M2').Value2 -ceq '00002' -and $null -eq $invoices.Range('E2').Value2) 'AI baseline or blank field changed'
-    Check ($overview.Range('C57').HasFormula -and $invoices.Range('F2').HasFormula) 'Formulas missing'
+    Check ($overview.Range('A10').Formula -eq '=H19+R18' -and
+           $overview.Range('F10').Formula -eq '=MAX(0,H18-R16)' -and
+           $invoices.Range('F2').HasFormula) 'Formulas missing'
     Check ($orders.Shapes.Count -ge 2 -and $invoices.Shapes.Count -ge 4) 'Form controls missing'
     Check ($orders.Shapes.Item(1).FormControlType -eq 1 -and $invoices.Shapes.Item(1).FormControlType -eq 1) 'Controls are not native checkboxes'
     Check ($orders.Range('A2').Value2 -is [bool] -and $invoices.Range('A2').Value2 -is [bool]) 'Checkbox Boolean values missing'

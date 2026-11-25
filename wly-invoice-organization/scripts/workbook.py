@@ -105,13 +105,30 @@ def formats(book):
         'substitution_unneeded': book.add_format({'bg_color': '#E2F0D9'}),
         'header': ruled(bg_color=BLUE, font_color='#FFFFFF', bold=True,
                         right=1, right_color='#627D98'),
-        'section': make(bg_color='#EAF0F6', bold=True),
-        'title': make(bg_color=BLUE, font_color='#FFFFFF', bold=True, font_size=18),
-        'metric_label': ruled(num_format='@'),
-        'metric': ruled(bg_color='#EAF0F6', font_size=16, bold=True, align='right',
-                        num_format=MONEY, left=1, left_color=GRID),
-        'count': ruled(align='right', num_format='#,##0'),
-        'subtitle': make(font_color='#546D86'),
+        'section': make(bg_color='#E8EEF5', bold=True, align='center_across'),
+        'subsection': make(bg_color='#F4F7FA', bold=True, align='center_across'),
+        'title': make(bg_color=BLUE, font_color='#FFFFFF', bold=True, font_size=18, align='center_across'),
+        **{f'{name}_{kind}': ruled(bg_color=fill, **options)
+           for name, fill in [('metric', '#FFFFFF'), ('excluded', GRAY)]
+           for kind, options in [
+               ('label', {'align': 'left', 'indent': 1, 'num_format': '@'}),
+               ('count', {'align': 'right', 'num_format': '#,##0'}),
+               ('money', {'align': 'right', 'num_format': MONEY, 'shrink': True}),
+           ]},
+        'excluded_section': make(bg_color=GRAY, bold=True, align='center_across'),
+        'subtitle': make(font_color='#546D86', align='center_across'),
+        'metadata': make(bg_color='#F4F7FA', align='center', text_wrap=True),
+        **{f'card_{name}_{part}': make(bg_color=fill, font_color=ink, bold=True, **options)
+           for name, fill, ink, size in [
+               ('total', BLUE, '#FFFFFF', 24),
+               ('gap', '#FCE4D6', '#8E3C25', 22),
+               ('orders', '#E8EEF5', BLUE, 18),
+               ('invoices', '#F4F7FA', BLUE, 18),
+           ]
+           for part, options in [
+               ('label', {'align': 'center_across'}),
+               ('value', {'align': 'center', 'font_size': size, 'num_format': MONEY, 'shrink': True}),
+           ]},
         'hint': make(text_wrap=True, bg_color=YELLOW),
     }
 
@@ -486,38 +503,79 @@ def unclassified_sheet(ws, files, fs):
 
 SUMMARY_FILE_ROW = 50
 SUMMARY_TOTAL_ROW = 57
+DASHBOARD_TOTAL_FORMULA = '=H19+R18'
+DASHBOARD_GAP_FORMULA = '=MAX(0,H18-R16)'
+DASHBOARD_FILE_POSITIONS = (((12, 17), 30), ((0, 5), 34), ((0, 5), 35), ((12, 17), 32), ((12, 17), 33))
+
+
+def verify_dashboard(formulas, rows, files):
+    cards = [
+        ('A', '全部金额', DASHBOARD_TOTAL_FORMULA),
+        ('F', '待补替票金额', DASHBOARD_GAP_FORMULA),
+        ('I', '图片无需替票金额', '=H19'),
+        ('N', '标准发票总金额', '=R18'),
+    ]
+    for col, label, formula in cards:
+        if rows.get('9', {}).get(col) != label or formulas.get(col + '10') != formula[1:]:
+            raise ValueError(f'总览公式或指标缺失: {label}')
+    required = {f'{col}{row}' for col, start, stop in [
+        ('H', 13, 20), ('R', 13, 20), ('H', 23, 25), ('R', 23, 25),
+        ('F', 28, 36), ('L', 28, 34), ('R', 28, 34),
+    ] for row in range(start, stop)}
+    if not (required | {'A37'}) <= formulas.keys():
+        raise ValueError('总览统计公式缺失')
+    counts = file_counts(files)
+    for (key, label), ((first, last), row) in zip(FILE_METRICS, DASHBOARD_FILE_POSITIONS):
+        cells = rows.get(str(row), {})
+        if cells.get(xl_col_to_name(first)) != label or cells.get(xl_col_to_name(last)) != str(counts[key]):
+            raise ValueError(f'总览统计与文件结果不符: {label}')
 
 
 def summary_sheet(ws, result, orders, invoices, fs):
     ws.hide_gridlines(2)
-    ws.set_column('A:A', 4)
-    ws.set_column('B:B', 46)
-    ws.set_column('C:C', 27)
-    ws.set_column('D:D', 4)
-    ws.set_column('E:M', 12, None, {'hidden': True})
-    ws.set_default_row(23)
-    ws.set_row(1, 34)
-    ws.merge_range('B2:C2', '发票整理总览', fs['title'])
-    ws.merge_range('B3:C3', 'INVOICE MANAGEMENT · SUMMARY', fs['subtitle'])
+    # Wider numeric columns serve the two- and three-panel rows.
+    for col, width in enumerate((38, 38, 38, 38, 44, 96, 36, 96, 16, 16, 32, 96,
+                                 38, 38, 38, 38, 44, 96)):
+        ws.set_column_pixels(col, col, width)
+    ws.set_column('S:AA', 12, None, {'hidden': True})
+    ws.set_default_row(19)
+    for row, height in [(1, 8), (2, 34), (4, 8), (6, 31), (7, 10), (10, 36), (11, 11),
+                        (20, 11), (25, 11), (36, 9)]:
+        ws.set_row(row - 1, height)
+
+    full = (0, 17)
+    screen_panel, invoice_panel = (0, 7), (10, 17)
+    parse_panel, repeat_panel, file_panel = (0, 5), (6, 11), (12, 17)
+
+    def band(row, columns, label, style='section'):
+        first, last = columns
+        cell_format = fs[style]
+        ws.write_string(row - 1, first, label, cell_format)
+        for col in range(first + 1, last + 1):
+            ws.write_blank(row - 1, col, None, cell_format)
+
+    band(2, full, '发票整理总览', 'title')
+    band(3, full, 'INVOICE MANAGEMENT', 'subtitle')
     groups = result['groups']
     conflicts = sum(bool(group['conflict_reasons']) for group in groups)
     detection = f'{len(groups)} 组 · {conflicts} 组冲突待核实' if groups else '无重复'
-    for row, name, value in [
-        (4, '整理时间', datetime.now().strftime('%Y-%m-%d %H:%M:%S')),
-        (5, '输入文件夹', Path(result['input']).name or result['input']),
-        (6, '重复检测结果', detection),
+    for columns, name, value in [
+        (parse_panel, '整理时间', datetime.now().strftime('%Y-%m-%d %H:%M:%S')),
+        (repeat_panel, '输入文件夹', Path(result['input']).name or result['input']),
+        (file_panel, '重复检测结果', detection),
     ]:
-        ws.write_string(row, 1, name, fs['text'])
-        ws.write_string(row, 2, value, fs['text'])
+        band(5, columns, name)
+        ws.merge_range(5, columns[0], 5, columns[1], value, fs['metadata'])
 
-    def section(row, label):
-        ws.merge_range(row - 1, 1, row - 1, 2, label, fs['section'])
-
-    def metric(row, label, formula, value, money=False):
-        ws.write_string(row - 1, 1, label, fs['metric_label'])
-        ws.write_formula(row - 1, 2, formula, fs['metric' if money else 'count'], value)
-        if money:
-            ws.set_row(row - 1, 32)
+    def metric(row, columns, label, formula, value, money=False, excluded=False):
+        first, last = columns
+        style = 'excluded' if excluded else 'metric'
+        label_format = fs[f'{style}_label']
+        number_format = fs[f'{style}_money' if money else f'{style}_count']
+        ws.write_string(row - 1, first, label, label_format)
+        for col in range(first + 1, last):
+            ws.write_blank(row - 1, col, None, label_format)
+        ws.write_formula(row - 1, last, formula, number_format, value)
 
     def total(rows, field):
         return float(sum(Decimal(str(record[field])) for record in rows
@@ -535,105 +593,126 @@ def summary_sheet(ws, result, orders, invoices, fs):
     needs = [record for record in selected_orders if record['替票状态'] == STATES[0]]
     no_need = [record for record in selected_orders if record['替票状态'] == STATES[2]]
 
-    section(9, '图片订单统计')
-    metric(10, '需要替票金额', f'=SUMIFS({screen_paid},{screen_valid},{screen_status},"需要替票")',
-           total(needs, screenshot_amount), True)
-    metric(11, '图片订单总数', f'=COUNTIFS({screen_valid})', len(selected_orders))
-    no_need_total = total(no_need, screenshot_amount)
-    metric(12, '无需替票金额', f'=SUMIFS({screen_paid},{screen_valid},{screen_status},"无需替票")',
-           no_need_total, True)
-    for row, state in enumerate((*STATES, ''), 13):
-        metric(row, f'{state or "未选择"}数量', f'=COUNTIFS({screen_valid},{screen_status},"{state}")',
+    band(12, screen_panel, '图片订单统计')
+    metric(13, screen_panel, '图片订单总数', f'=COUNTIFS({screen_valid})', len(selected_orders))
+    for row, state in enumerate((*STATES, ''), 14):
+        metric(row, screen_panel, f'{state or "未选择"}数量', f'=COUNTIFS({screen_valid},{screen_status},"{state}")',
                sum((record['替票状态'] or '') == state for record in selected_orders))
+    need_total = total(needs, screenshot_amount)
+    no_need_total = total(no_need, screenshot_amount)
+    metric(18, screen_panel, '需要替票金额', f'=SUMIFS({screen_paid},{screen_valid},{screen_status},"需要替票")',
+           need_total, money=True)
+    metric(19, screen_panel, '无需替票金额', f'=SUMIFS({screen_paid},{screen_valid},{screen_status},"无需替票")',
+           no_need_total, money=True)
 
-    section(18, '标准发票统计')
-    metric(19, '发票总数量', f'=COUNTIFS({invoice_valid})', len(selected_invoices))
+    band(12, invoice_panel, '标准发票统计')
+    metric(13, invoice_panel, '发票总数量', f'=COUNTIFS({invoice_valid})', len(selected_invoices))
+    replacements = [entry for entry in selected_invoices if entry[INVOICE_CHECKBOX] is True]
+    regular = [entry for entry in selected_invoices if entry[INVOICE_CHECKBOX] is False]
+    replacement_total = total(replacements, invoice_amount)
+    regular_total = total(regular, invoice_amount)
     invoice_total = total(selected_invoices, invoice_amount)
-    metric(20, '发票总金额', '=SUM(C22,C24)', invoice_total, True)
-    for row, checked, label in [(21, True, '替票发票'), (23, False, '非替票发票')]:
-        entries = [entry for entry in selected_invoices if entry[INVOICE_CHECKBOX] is checked]
+    for row, checked, label, entries, value in [
+        (14, True, '替票发票', replacements, replacement_total),
+        (15, False, '非替票发票', regular, regular_total),
+    ]:
         criteria = f'{invoice_valid},InvoiceRows[{INVOICE_CHECKBOX}],{str(checked).upper()}'
-        metric(row, f'{label}数量', f'=COUNTIFS({criteria})', len(entries))
-        metric(row + 1, f'{label}金额', f'=SUMIFS({invoice_paid},{criteria})', total(entries, invoice_amount), True)
-    metric(25, '发票金额待补齐数量',
+        metric(row, invoice_panel, f'{label}数量', f'=COUNTIFS({criteria})', len(entries))
+        metric(row + 2, invoice_panel, f'{label}金额', f'=SUMIFS({invoice_paid},{criteria})', value, money=True)
+    metric(18, invoice_panel, '发票总金额', '=SUM(R16,R17)', invoice_total, money=True)
+    missing_invoices = sum(not isinstance(record[invoice_amount], (int, float)) for record in selected_invoices)
+    metric(19, invoice_panel, '发票金额待补齐数量',
            f'=SUMPRODUCT(--(InvoiceRows[是否计入]=TRUE),--(InvoiceRows[记录编号]<>""),--(ISNUMBER({invoice_paid})=FALSE))',
-           sum(not isinstance(record[invoice_amount], (int, float)) for record in selected_invoices))
+           missing_invoices)
 
-    section(27, '未计入数据')
-    for row, rows, table, label, field in [
-        (28, orders, 'ScreenshotRows', '截图订单', screenshot_amount),
-        (30, invoices, 'InvoiceRows', '标准发票', invoice_amount),
+    band(8, full, '核心金额')
+    amount_gap = float(max(Decimal(0), Decimal(str(need_total)) - Decimal(str(replacement_total))))
+    for columns, name, formula, value, style in [
+        ((0, 4), '全部金额', DASHBOARD_TOTAL_FORMULA,
+         float(Decimal(str(no_need_total)) + Decimal(str(invoice_total))), 'total'),
+        ((5, 7), '待补替票金额', DASHBOARD_GAP_FORMULA, amount_gap, 'gap'),
+        ((8, 12), '图片无需替票金额', '=H19', no_need_total, 'orders'),
+        ((13, 17), '标准发票总金额', '=R18', invoice_total, 'invoices'),
+    ]:
+        band(9, columns, name, f'card_{style}_label')
+        first, last = columns
+        cell_format = fs[f'card_{style}_value']
+        ws.merge_range(9, first, 9, last, '', cell_format)
+        ws.write_formula(9, first, formula, cell_format, value)
+
+    band(21, full, '未计入数据')
+    for columns, rows, table, label, field in [
+        (screen_panel, orders, 'ScreenshotRows', '截图订单', screenshot_amount),
+        (invoice_panel, invoices, 'InvoiceRows', '标准发票', invoice_amount),
     ]:
         criteria = f'{table}[是否计入],FALSE,{table}[记录编号],"<>"'
         excluded = [record for record in rows if record[INCLUDE] is False]
-        metric(row, f'未计入{label}数量', f'=COUNTIFS({criteria})', len(excluded))
-        metric(row + 1, f'未计入{label}金额', f'=SUMIFS({table}[{field}],{criteria})', total(excluded, field), True)
+        band(22, columns, f'未计入{label}', 'excluded_section')
+        metric(23, columns, '数量', f'=COUNTIFS({criteria})', len(excluded), excluded=True)
+        metric(24, columns, '金额', f'=SUMIFS({table}[{field}],{criteria})', total(excluded, field),
+               money=True, excluded=True)
 
-    section(33, '数据质量与异常')
+    band(26, full, '数据质量与异常')
+    for columns, label in [(parse_panel, '解析与识别'), (repeat_panel, '重复检测'), (file_panel, '文件处理')]:
+        band(27, columns, label, 'subsection')
     review_amount = 'ScreenshotRows[金额识别状态],"待人工核实"'
     missing = sum(record['金额识别状态'] == '待人工核实' for record in orders)
-    metric(34, '金额待核实数量', f'=COUNTIF({review_amount})', missing)
-    metric(35, '需要替票但金额待补齐数量',
+    metric(28, parse_panel, '金额待核实数量', f'=COUNTIF({review_amount})', missing)
+    metric(29, parse_panel, '需要替票但金额待补齐数量',
            f'=COUNTIFS({screen_valid},{screen_status},"需要替票",{review_amount})',
            sum(record['金额识别状态'] == '待人工核实' for record in needs))
-    metric(36, '截图待人工拆分数量', '=ROUND(SUM(ScreenshotRows[拆分来源计数]),0)',
+    metric(30, parse_panel, '截图待人工拆分数量', '=ROUND(SUM(ScreenshotRows[拆分来源计数]),0)',
            round(sum(record['拆分来源计数'] for record in orders)))
-    metric(37, '平台待识别来源截图数量', '=ROUND(SUM(ScreenshotRows[待识别来源计数]),0)',
+    metric(31, parse_panel, '平台待识别来源截图数量', '=ROUND(SUM(ScreenshotRows[待识别来源计数]),0)',
            round(sum(record['待识别来源计数'] for record in orders)))
     invoice_issues = sum(record['解析状态'] == '待人工核实' for record in invoices)
-    metric(38, '发票解析异常数量', '=COUNTIF(InvoiceRows[解析状态],"待人工核实")', invoice_issues)
-    metric(39, '发票号码待核实数量', '=COUNTIFS(InvoiceRows[发票号码],"",InvoiceRows[记录编号],"<>")',
+    metric(32, parse_panel, '发票解析异常数量', '=COUNTIF(InvoiceRows[解析状态],"待人工核实")', invoice_issues)
+    metric(33, parse_panel, '发票号码待核实数量', '=COUNTIFS(InvoiceRows[发票号码],"",InvoiceRows[记录编号],"<>")',
            sum(not record['发票号码'] for record in invoices))
     for row, group in enumerate(groups):
-        ws.write_string(row, 4, group['kind'])
-        ws.write_number(row, 5, group['record_count'])
-        ws.write_number(row, 6, int(bool(group['conflict_reasons'])))
+        ws.write_string(row, 18, group['kind'])
+        ws.write_number(row, 19, group['record_count'])
+        ws.write_number(row, 20, int(bool(group['conflict_reasons'])))
     last_group = max(1, len(groups))
-    kinds, records, conflict_cells = (f'${col}$1:${col}${last_group}' for col in ('E', 'F', 'G'))
-    for row, kind, label in [(40, 'screenshot', '截图'), (42, 'invoice', '发票')]:
+    kinds, records, conflict_cells = (f'${col}$1:${col}${last_group}' for col in ('S', 'T', 'U'))
+    for row, kind, label in [(28, 'screenshot', '截图'), (30, 'invoice', '发票')]:
         matching = [group for group in groups if group['kind'] == kind]
-        metric(row, f'重复{label}组数', f'=COUNTIF({kinds},"{kind}")', len(matching))
-        metric(row + 1, f'重复{label}记录数', f'=SUMIF({kinds},"{kind}",{records})',
+        metric(row, repeat_panel, f'重复{label}组数', f'=COUNTIF({kinds},"{kind}")', len(matching))
+        metric(row + 1, repeat_panel, f'重复{label}记录数', f'=SUMIF({kinds},"{kind}",{records})',
                sum(group['record_count'] for group in matching))
-    metric(44, '冲突待核实组数', f'=SUM({conflict_cells})', conflicts)
-    metric(45, '待判断重复记录数',
+    metric(32, repeat_panel, '冲突待核实组数', f'=SUM({conflict_cells})', conflicts)
+    metric(33, repeat_panel, '待判断重复记录数',
            '=COUNTIF(ScreenshotRows[重复标识],"待判断")+COUNTIF(InvoiceRows[重复标识],"待判断")',
            sum(record[REPEAT] == '待判断' for record in (*orders, *invoices)))
-    metric(46, '截图订单表内行数', '=COUNTIF(ScreenshotRows[记录编号],"<>")', len(orders))
-    metric(47, '标准发票记录数', '=COUNTIF(InvoiceRows[记录编号],"<>")', len(invoices))
+    metric(28, file_panel, '截图订单表内行数', '=COUNTIF(ScreenshotRows[记录编号],"<>")', len(orders))
+    metric(29, file_panel, '标准发票记录数', '=COUNTIF(InvoiceRows[记录编号],"<>")', len(invoices))
 
     files = result['files']
     last_file = max(1, len(files))
     for row, entry in enumerate(files):
         if not entry.get('evidence'):
-            ws.write_string(row, 7, entry['id'])
-        for col, flag in enumerate(file_flags(entry), 8):
+            ws.write_string(row, 21, entry['id'])
+        for col, flag in enumerate(file_flags(entry), 22):
             ws.write_number(row, col, int(flag))
-    metric(48, '归档或输入异常文件数', f'=COUNTA($H$1:$H${last_file})',
+    metric(31, file_panel, '归档或输入异常文件数', f'=COUNTA($V$1:$V${last_file})',
            sum(not entry.get('evidence') for entry in files))
     counts = file_counts(files)
-    for index, (key, label) in enumerate(FILE_METRICS):
-        col = xl_col_to_name(8 + index)
-        metric(SUMMARY_FILE_ROW + index, label, f'=SUM(${col}$1:${col}${last_file})', counts[key])
+    for index, ((key, label), (columns, row)) in enumerate(zip(FILE_METRICS, DASHBOARD_FILE_POSITIONS)):
+        col = xl_col_to_name(22 + index)
+        metric(row, columns, label, f'=SUM(${col}$1:${col}${last_file})', counts[key])
 
-    section(SUMMARY_TOTAL_ROW - 1, '全部金额')
-    metric(SUMMARY_TOTAL_ROW, '全部金额', '=C12+C20',
-           float(Decimal(str(no_need_total)) + Decimal(str(invoice_total))), True)
-    ws.merge_range('B58:C58', '图片无需替票金额 + 标准发票总金额', fs['subtitle'])
-    ws.merge_range('B59:C59', '', fs['hint'])
-    ws.set_row(58, 33)
+    ws.merge_range('A37:R37', '', fs['hint'])
     incomplete = '存在未确认状态、缺失金额或待拆分截图。请核对总览和明细。'
     ready = '总览金额随明细的勾选、状态与金额更新。'
     unresolved = sum(record['替票状态'] in (None, '待确认') for record in selected_orders)
-    missing_invoices = any(not isinstance(record[invoice_amount], (int, float)) for record in selected_invoices)
-    ws.write_formula('B59', f'=IF(OR(C14>0,C16>0,C25>0,C34>0,C36>0),"{incomplete}","{ready}")', fs['hint'],
+    ws.write_formula('A37', f'=IF(OR(H15>0,H17>0,R19>0,F28>0,F30>0),"{incomplete}","{ready}")', fs['hint'],
                      incomplete if unresolved or missing_invoices or missing
                      or any(record['拆分来源计数'] for record in orders) else ready)
-    ws.merge_range('B60:C60', '筛选「重复标识」查看重复记录，并用「是否计入」控制汇总。', fs['hint'])
-    ws.merge_range('B61:C61', '普通备注写在「备注」列。可用单元格 Notes 说明修改原因。', fs['subtitle'])
-    ws.set_portrait()
+    ws.merge_range('A38:R38', '筛选「重复标识」查看重复记录，用「是否计入」控制汇总。普通备注写在「备注」列，修改原因可写在单元格 Notes。', fs['text'])
+    ws.set_landscape()
+    ws.center_horizontally()
     ws.fit_to_pages(1, 1)
-    ws.print_area('B2:C61')
+    ws.print_area('A2:R38')
 
 
 def write_checkbox_forms(template, path):
