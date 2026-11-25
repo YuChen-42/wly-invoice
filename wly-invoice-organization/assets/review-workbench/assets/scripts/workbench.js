@@ -75,15 +75,14 @@
   }
 
   function sourceNumber(value) {
-    const match = /^(?:IMG|INV)-(\d+)$/.exec(value);
+    const match = /^(?:IMG|INV|SRC)-(\d+)$/.exec(value);
     return match ? Number(match[1]) : null;
   }
 
   function groupRecords(records) {
     const groups = new Map();
     for (const record of records) {
-      // Multiple screenshot rows share a source; an invoice is one file and one row.
-      const key = record.kind === "screenshot" ? `screenshot:${record.source}` : record.key;
+      const key = Review.groupKey(record);
       if (!groups.has(key)) {
         groups.set(key, {
           key, records: [], source: sourceNumber(record.source),

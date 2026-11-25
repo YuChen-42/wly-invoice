@@ -48,7 +48,7 @@ async function PreloadedDataAdapter(payload, workbook) {
     check(fields && typeof id === "string" && id && key === `${kind}:${id}` && !keys.has(key)
       && typeof source === "string" && source && sourceFile && typeof target === "string"
       && Review.states.includes(status) && Array.isArray(unknown) && new Set(unknown).size === unknown.length
-      && excel?.sheet === (kind === "screenshot" ? "截图订单明细" : "标准发票明细")
+      && excel?.sheet === Review.sheetNames[kind]
       && Number.isInteger(excel.row) && excel.row >= 2 && excel.row <= 1048576
       && ["id", "status", ...fields.map(field => field.id)]
         .every(field => new RegExp(`^[A-Z]{1,3}${excel.row}$`).test(excel.cells?.[field] || "")));

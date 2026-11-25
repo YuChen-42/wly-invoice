@@ -8,7 +8,7 @@ import { chromium } from "playwright-core";
 
 const root = await mkdtemp(join(tmpdir(), "wly-review-preloaded-"));
 const workbook = process.env.WLY_WORKBOOK || execFileSync(process.env.WLY_PYTHON || "python",
-  ["-B", "-X", "utf8", fileURLToPath(new URL("fixture.py", import.meta.url)), root, "--with-converted-images"],
+  ["-B", "-X", "utf8", fileURLToPath(new URL("fixture.py", import.meta.url)), root, "--business-review"],
   { encoding: "utf8" }).trim();
 const bundle = join(dirname(workbook), "审核工作台");
 const app = join(bundle, "发票审核.html");
@@ -38,7 +38,7 @@ async function select(record) {
   if (await current() === record.id) return;
   const row = page.locator(`[data-key="${record.key}"]`);
   if (!await row.count()) {
-    const group = record.kind === "screenshot" ? "screenshot:" + record.source : record.key;
+    const group = record.kind === "invoice" ? record.key : record.kind + ":" + record.source;
     await page.locator(`[data-focus="group:${group}"]`).click();
   }
   await row.click();
@@ -110,6 +110,13 @@ try {
         await waitText("#page-number", `2 / ${count}`);
       }
     }
+    const orders = payload.records.filter(record => record.kind === "nonstandard");
+    assert.equal(orders.length, 2);
+    await select(orders[0]);
+    const group = page.locator(`[data-focus="group:nonstandard:${orders[0].source}"]`);
+    assert.match(await group.textContent(), /2 条/);
+    await select(orders[1]);
+    assert.match(decodeURIComponent(await preview.getAttribute("src")), /\/preview\/[^/]+\/1\.png$/);
   }
   await select(image);
   await page.locator("#skip").click();
@@ -202,11 +209,17 @@ try {
       changed: Object.keys(original.parts).filter(path => !compare(path)),
       reviewed: reviewed.records.length,
       metadata: reviewed.meta.state,
+      visible: reviewed.sheets.filter(sheet => sheet.state === "visible").map(sheet => sheet.name),
     };
   }, [[...original], [...result]]);
   const allowed = new Set(["[Content_Types].xml", "xl/workbook.xml", "xl/_rels/workbook.xml.rels",
     "xl/sharedStrings.xml", "xl/worksheets/sheet2.xml", "xl/worksheets/sheet3.xml"]);
+  if (parts.visible.includes("非标准图片明细")) allowed.add("xl/worksheets/sheet5.xml");
   assert.ok(parts.changed.every(path => allowed.has(path)), parts.changed.join(", "));
+  if (!process.env.WLY_WORKBOOK) {
+    assert.equal(parts.visible.length, 5);
+    assert.ok(parts.changed.includes("xl/worksheets/sheet5.xml"));
+  }
   assert.equal(parts.reviewed, payload.records.length);
   assert.equal(parts.metadata, "hidden");
   await page.locator("#workbook-input").setInputFiles(workbook);
@@ -223,6 +236,14 @@ try {
   assert.equal(await state(), "审核不通过");
   await select(image);
   assert.equal(await field("merchant").inputValue(), "预载审核修改 </script>");
+  if (!process.env.WLY_WORKBOOK) {
+    const nonstandard = payload.records.filter(record => record.kind === "nonstandard");
+    await select(nonstandard[0]);
+    assert.equal(await state(), "核对无误");
+    await select(nonstandard[1]);
+    assert.equal(await state(), "核对完成（存在无法确定项）");
+    assert.ok(await page.locator('#field-paid').locator("..").locator('input[type="checkbox"]').isChecked());
+  }
   assert.deepEqual(errors, []);
   assert.deepEqual(network, []);
   console.log(`通过：预载模式离线审核、相对图片及 PDF 预览、草稿备份恢复、双入口数据同源、${payload.records.length} 条记录导出重导入`);

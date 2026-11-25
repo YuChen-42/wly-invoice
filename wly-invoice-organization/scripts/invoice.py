@@ -462,7 +462,7 @@ def duplicate_groups(files):
 
 
 def report(result):
-    from workbook import REVIEW_LAYOUT, file_counts, is_business_layout
+    from workbook import file_counts, has_review_columns, is_business_layout
 
     files, groups = result['files'], result['groups']
     workbook = Path(result['output']) / WORKBOOK
@@ -470,7 +470,7 @@ def report(result):
     preloaded = workbench.with_name(PRELOADED_PAGE)
     review = {}
     business_layout = is_business_layout(result)
-    if (result['phase'] == 'final' and not business_layout and result.get('layout_version', 1) >= REVIEW_LAYOUT
+    if (result['phase'] == 'final' and has_review_columns(result.get('layout_version', 1), business_layout)
             and workbench.is_file()):
         review = {'review_workbench': (preloaded if preloaded.is_file() else workbench).as_uri()}
         if preloaded.is_file():
@@ -1109,7 +1109,7 @@ def bundle_review_workbench(output, canonical=None, workbook=None):
 
 
 def preview(args):
-    from workbook import BUSINESS_LAYOUT, REVIEW_V1_2_LAYOUT, canonical_data, render_workbook
+    from workbook import BUSINESS_REVIEW_LAYOUT, REVIEW_V1_2_LAYOUT, canonical_data, has_review_columns, render_workbook
 
     target = args.run / 'result.json'
     if target.exists():
@@ -1129,11 +1129,9 @@ def preview(args):
             entry['first_record'] = next_nonstandard_record
             next_nonstandard_record += row_count(entry)
 
-    # Existing in-process review callers pass a Namespace from before this option existed.
-    # The CLI always supplies the option, which defaults to the five-sheet layout.
-    review_compatible = getattr(args, 'review_compatible', True)
+    review_compatible = getattr(args, 'review_compatible', False)
     if review_compatible and next_nonstandard_record > 1:
-        raise ValueError('四表审核兼容模式无法容纳非标准图片记录。请生成五表工作簿并在 Excel 或 WPS 中审核。')
+        raise ValueError('四表审核兼容模式无法容纳非标准图片记录。请使用默认五表模式生成工作簿及审核工作台。')
 
     if previous := getattr(args, 'previous_workbook', None):
         result['inheritance_warnings'] = previous_workbook_edits(previous.resolve(), files)
@@ -1143,13 +1141,13 @@ def preview(args):
         staging = Path(temp) / OUTPUT
         result['evidence_dir'] = EVIDENCE_DIRECTORY
         archive(result, staging)
-        result.update(groups=duplicate_groups(files), phase='preview',
-                      layout_version=REVIEW_V1_2_LAYOUT if review_compatible else BUSINESS_LAYOUT)
+        layout_version = REVIEW_V1_2_LAYOUT if review_compatible else BUSINESS_REVIEW_LAYOUT
+        result.update(groups=duplicate_groups(files), phase='preview', layout_version=layout_version)
         canonical = canonical_data(result)
         workbook = render_workbook(canonical, staging)
         verify_workbook(BytesIO(workbook), staging, result)
         (staging / WORKBOOK).write_bytes(workbook)
-        if review_compatible:
+        if has_review_columns(layout_version, not review_compatible):
             bundle_review_workbench(staging, canonical, workbook)
         publish_directory(staging, output)
     save_json(target, result)
@@ -1157,12 +1155,12 @@ def preview(args):
 
 
 def finish(args):
-    from workbook import REVIEW_LAYOUT, is_business_layout
+    from workbook import has_review_columns, is_business_layout
 
     target = args.run / 'result.json'
     result = read_json(target)
     verify_result(args.run, result)
-    if not is_business_layout(result) and result.get('layout_version', 1) >= REVIEW_LAYOUT:
+    if has_review_columns(result.get('layout_version', 1), is_business_layout(result)):
         bundle_review_workbench(Path(result['output']))
     if result['phase'] != 'final':
         result['phase'] = 'final'

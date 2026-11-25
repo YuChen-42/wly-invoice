@@ -3,6 +3,7 @@
 from argparse import Namespace
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import zlib
 
@@ -27,7 +28,7 @@ def png():
             + chunk(b'IDAT', zlib.compress(b''.join(rows))) + chunk(b'IEND', b''))
 
 
-def main(root, with_converted_images=False):
+def main(root, business_review=False):
     source = root / 'input'
     source.mkdir(parents=True)
     (source / '00 订单截图.png').write_bytes(png())
@@ -44,7 +45,7 @@ def main(root, with_converted_images=False):
     (source / '02 单页' / name).write_bytes(sample.read_bytes())
     (source / '03 待审核发票' / '不通过回归.pdf').write_bytes(sample.read_bytes())
     (source / '04 待分类.png').write_bytes(png())
-    if with_converted_images:
+    if business_review:
         from PIL import Image
         from pillow_heif import from_pillow
 
@@ -71,10 +72,13 @@ def main(root, with_converted_images=False):
             parsed[ident] = {'number': f'{int(path[:2]) + 1:05d}',
                              'items': ['文具', '办公耗材'], 'amount': '125.30' if is_first else '0.07'}
         elif path.endswith(('.heic', '.tiff')):
-            classifications[ident] = {'kind': 'screenshot'}
+            nonstandard = path.endswith('.tiff')
+            classifications[ident] = {'kind': 'nonstandard' if nonstandard else 'screenshot'}
             parsed[ident] = {'platform': '示例平台', 'orders': [
-                {'amount': '0.09', 'merchant': '示例店铺', 'products': ['商品']},
+                {'amount': '0.09', 'merchant': '示例店铺', 'products': ['商品'], 'business_type': '商品采购'},
             ]}
+            if nonstandard:
+                parsed[ident]['orders'].append({'amount': None, 'merchant': '第二店铺', 'products': ['另一商品']})
         else:
             classifications[ident] = {'kind': 'unclassified', 'reason': '测试待分类图片'}
     classification = run / 'classification.json'
@@ -82,11 +86,16 @@ def main(root, with_converted_images=False):
     save_json(classification, classifications)
     save_json(results, parsed)
     prepare(Namespace(run=run, classification=classification))
-    initial = preview(Namespace(run=run, parsed=results))
-    finish(Namespace(run=run))
-    assert verify(Namespace(run=run))['workbook'] == initial['workbook']
-    print(initial['workbook'])
+    if business_review:
+        subprocess.run([sys.executable, '-B', str(SKILL / 'scripts' / 'invoice.py'), 'preview',
+                        '--run', str(run), '--parsed', str(results)], check=True, stdout=subprocess.DEVNULL)
+    else:
+        preview(Namespace(run=run, parsed=results, review_compatible=True))
+    final = finish(Namespace(run=run))
+    assert verify(Namespace(run=run)) == final
+    assert 'review_workbench_import' in final
+    print(final['workbook'])
 
 
 if __name__ == '__main__':
-    main(Path(sys.argv[1]).resolve(), '--with-converted-images' in sys.argv[2:])
+    main(Path(sys.argv[1]).resolve(), '--business-review' in sys.argv[2:])

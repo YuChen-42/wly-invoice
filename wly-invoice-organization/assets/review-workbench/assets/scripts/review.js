@@ -8,18 +8,23 @@ globalThis.Review = (() => {
   const states = Object.freeze([...legacyStates, rejected]);
   const category = status => status === pending ? "pending" : status === rejected ? "rejected" : "passed";
   const statusHeader = "人工审核情况";
+  const imageFields = [
+    { id: "merchant", header: "店铺名称", baseline: "初始店铺" },
+    { id: "products", header: "商品名称", baseline: "初始商品", multiline: true },
+    { id: "paid", header: "实际支付金额", baseline: "初始金额", money: true },
+  ];
   const fields = {
-    screenshot: [
-      { id: "merchant", header: "店铺名称", baseline: "初始店铺" },
-      { id: "products", header: "商品名称", baseline: "初始商品", multiline: true },
-      { id: "paid", header: "实际支付金额", baseline: "初始金额", money: true },
-    ],
+    screenshot: imageFields,
     invoice: [
       { id: "number", header: "发票号码", baseline: "初始号码" },
       { id: "items", header: "项目名称", baseline: "初始项目", multiline: true },
       { id: "total", header: "价税合计（小写）", baseline: "初始合计", money: true },
     ],
+    nonstandard: imageFields,
   };
+  const sheetNames = { screenshot: "截图订单明细", invoice: "标准发票明细", nonstandard: "非标准图片明细" };
+  const isImageOrder = kind => fields[kind] === imageFields;
+  const groupKey = record => isImageOrder(record.kind) ? `${record.kind}:${record.source}` : record.key;
 
   // Spreadsheet numbers can use exponent notation. Expand them without using a floating-point value.
   function decimal(value) {
@@ -132,7 +137,8 @@ globalThis.Review = (() => {
   }
 
   return {
-    states, legacyStates, pending, rejected, passed, category, statusHeader, fields, decimal, validMoney, textValue,
+    states, legacyStates, pending, rejected, passed, category, statusHeader, fields, sheetNames, isImageOrder, groupKey,
+    decimal, validMoney, textValue,
     snapshot, recordInfo, update, changed, confirm, reject, reset, next,
   };
 })();

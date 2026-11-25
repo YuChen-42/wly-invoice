@@ -10,9 +10,8 @@ globalThis.ReviewWorkbook = (() => {
   const META = "_HTML_Review";
   const META_VERSION = "1";
   const META_HEADERS = ["工作表类型", "记录编号", "无法确定字段"];
-  const names = ["统计总览", "截图订单明细", "标准发票明细", "待分类文件"];
-  const kinds = ["screenshot", "invoice"];
-  const { statusHeader, states, legacyStates, pending, rejected, fields } = Review;
+  const { statusHeader, states, legacyStates, pending, rejected, fields, sheetNames, isImageOrder, groupKey } = Review;
+  const names = ["统计总览", sheetNames.screenshot, sheetNames.invoice, "待分类文件"];
 
   const elements = (node, name, ns = M) => node.getElementsByTagNameNS(ns, name);
   const children = (node, name, ns = M) => [...(node?.children || [])]
@@ -181,7 +180,7 @@ globalThis.ReviewWorkbook = (() => {
 
   function readDetail(book, info, kind) {
     const { parts, strings } = book;
-    const sheet = { ...info, doc: xml(parts, info.path), rels: relations(parts, info.path, false) };
+    const sheet = { ...info, kind, doc: xml(parts, info.path), rels: relations(parts, info.path, false) };
     const { doc, rels, name } = sheet;
     const rows = children(child(doc.documentElement, "sheetData"), "row");
     const headers = new Map();
@@ -193,7 +192,8 @@ globalThis.ReviewWorkbook = (() => {
       headers.set(value, col);
     }
     const required = ["记录编号", "源文件", statusHeader, ...fields[kind].flatMap(field => [field.header, field.baseline])];
-    if (kind === "screenshot") required.push("来源文件编号", "订单拆分状态");
+    const imageOrder = isImageOrder(kind);
+    if (imageOrder) required.push("来源文件编号", "订单拆分状态");
     for (const header of required) check(headers.has(header), `「${name}」缺少「${header}」列。`);
     sheet.headers = headers;
     const cellsById = new Map();
@@ -230,7 +230,7 @@ globalThis.ReviewWorkbook = (() => {
         values[field.id] = cellValue(get(field.header), strings, field.header, field.money,
           status === pending || status === rejected);
       }
-      const source = kind === "screenshot" ? value("来源文件编号") : id;
+      const source = imageOrder ? value("来源文件编号") : id;
       check(source, `「${name}」的 ${id} 缺少来源文件编号。`);
       const key = `${kind}:${id}`;
       const targets = [...fields[kind], { id: "status", header: statusHeader }, { id: "id", header: "记录编号" }];
@@ -242,7 +242,7 @@ globalThis.ReviewWorkbook = (() => {
         details: {
           key, id, kind, source, target: hyperlinks.get(linkAddress) || "",
           displayName: value("源文件"),
-          split: kind === "screenshot" && value("订单拆分状态") === "待人工拆分",
+          split: imageOrder && value("订单拆分状态") === "待人工拆分",
           excel,
         },
         original, values, status,
@@ -293,29 +293,31 @@ globalThis.ReviewWorkbook = (() => {
       path: partTarget(BOOK, rels.get(node.getAttributeNS(R, "id")), "worksheet"),
     }));
     const visible = sheets.filter(sheet => sheet.state === "visible").map(sheet => sheet.name);
+    const expected = visible.length === 5 ? [...names, sheetNames.nonstandard] : names;
     check(sheets.length >= 4 && new Set(sheets.map(sheet => sheet.path)).size === sheets.length
       && new Set(sheets.map(sheet => sheet.name)).size === sheets.length
-      && visible.length === names.length && visible.every((name, index) => name === names[index]),
-    "工作簿必须保留 Skill 生成的四张可见工作表及原有顺序。");
+      && visible.length === expected.length && visible.every((name, index) => name === expected[index]),
+    "工作簿必须保留 Skill 生成的四张或五张可见工作表及原有顺序。");
     for (const sheet of sheets) check(Object.hasOwn(parts, sheet.path), `工作簿缺少「${sheet.name}」。`);
     const stringsRel = [...rels.values()].find(rel => rel.getAttribute("Type") === `${R}/sharedStrings`);
     const stringsPath = stringsRel ? partTarget(BOOK, stringsRel, "sharedStrings") : null;
     const strings = stringsPath ? [...elements(xml(parts, stringsPath), "si")]
       .map(node => unescapeText(richText(node))) : [];
     const book = { parts, doc, sheets, stringsPath, strings };
-    const details = kinds.map((kind, index) => readDetail(book,
-      sheets.find(sheet => sheet.name === names[index + 1]), kind));
+    const details = Object.entries(sheetNames).filter(([, name]) => visible.includes(name))
+      .map(([kind, name]) => readDetail(book, sheets.find(sheet => sheet.name === name), kind));
     const all = new Map(details.flatMap(detail => detail.records.map(record => [record.details.key, record])));
     const meta = sheets.find(sheet => sheet.name === META);
     const unknowns = readMeta(book, meta, all);
     const records = [...all.values()].map(({ details, original, values, status }) =>
       Review.recordInfo(details, original, values, unknowns.get(details.key) || [], status));
-    const screenshotLinks = new Map();
-    for (const record of records.filter(item => item.kind === "screenshot")) {
-      const previous = screenshotLinks.get(record.source);
+    const imageLinks = new Map();
+    for (const record of records.filter(item => isImageOrder(item.kind))) {
+      const key = groupKey(record);
+      const previous = imageLinks.get(key);
       check(previous === undefined || previous === record.target,
-        `同一截图来源 ${record.source} 指向不同的证据文件。`);
-      screenshotLinks.set(record.source, record.target);
+        `同一图片来源 ${record.source} 指向不同的证据文件。`);
+      imageLinks.set(key, record.target);
     }
     return { ...book, details, meta, records };
   }
@@ -402,8 +404,8 @@ globalThis.ReviewWorkbook = (() => {
     const edits = new Map();
     const changed = new Map();
     let sharedRemoved = 0;
-    for (const [index, sheet] of book.details.entries()) {
-      const kind = kinds[index];
+    for (const sheet of book.details) {
+      const { kind } = sheet;
       const cellsChanged = [];
       for (const base of sheet.records) {
         const record = updates.get(base.details.key);

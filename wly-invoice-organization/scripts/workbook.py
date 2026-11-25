@@ -34,6 +34,7 @@ MANUAL_LAYOUT = 6
 REVIEW_LAYOUT = 7
 REVIEW_V1_2_LAYOUT = 8
 BUSINESS_LAYOUT = 9
+BUSINESS_REVIEW_LAYOUT = 10
 INCLUDE = '是否计入'
 REPEAT = '重复标识'
 REMARK = '备注'
@@ -54,9 +55,11 @@ SCREEN_HEADERS = (*SCREEN_VISIBLE, *SCREEN_BASELINES.values(), ROW_KEY, CHECKBOX
                   '拆分来源计数', '待识别来源计数')
 INVOICE_HEADERS = (*INVOICE_VISIBLE, *INVOICE_BASELINES.values(), ROW_KEY, CHECKBOX_INDEX)
 EDITABLE = dict.fromkeys(IMAGE_KINDS, SCREEN_BASELINES) | {'invoice': INVOICE_BASELINES}
+IMAGE_REVIEW_FIELDS = {'merchant': '店铺名称', 'products': '商品名称', 'paid': '实际支付金额'}
 REVIEW_FIELDS = {
-    'screenshot': {'merchant': '店铺名称', 'products': '商品名称', 'paid': '实际支付金额'},
+    'screenshot': IMAGE_REVIEW_FIELDS,
     'invoice': {'number': '发票号码', 'items': '项目名称', 'total': '价税合计（小写）'},
+    'nonstandard': IMAGE_REVIEW_FIELDS,
 }
 FILE_METRICS = (
     ('unclassified_files', '待分类文件数量'),
@@ -182,15 +185,19 @@ def is_business_layout(result):
     return version >= BUSINESS_LAYOUT or (version == REVIEW_V1_2_LAYOUT and 'evidence_dir' not in result)
 
 
+def has_review_columns(layout_version, business_layout):
+    return layout_version >= (BUSINESS_REVIEW_LAYOUT if business_layout else REVIEW_LAYOUT)
+
+
 def review_states(layout_version):
     return REVIEW_STATES_V1_1 if layout_version == REVIEW_LAYOUT else REVIEW_STATES
 
 
 def manual_headers(headers, visible, baselines, layout_version, business_layout):
-    if business_layout:
-        return headers
     width = len(visible)
-    review = (REVIEW,) if layout_version >= REVIEW_LAYOUT else ()
+    review = (REVIEW,) if has_review_columns(layout_version, business_layout) else ()
+    if business_layout:
+        return (*visible, *review, *headers[width:])
     return (*[header for header in visible if header != BUSINESS_TYPE], *review,
             *[header for header in headers[width:] if header != baselines[BUSINESS_TYPE]])
 
@@ -290,9 +297,8 @@ def detail_data(entry, index, order, key, groups):
 def canonical_data(result):
     """Normalize the parsed Skill results once for both renderers."""
     groups = {group['id']: group for group in result['groups']}
-    records = {kind: [] for kind in REVIEW_FIELDS}
-    if is_business_layout(result):
-        records['nonstandard'] = []
+    kinds = DETAIL_SHEETS if is_business_layout(result) else ('screenshot', 'invoice')
+    records = {kind: [] for kind in kinds}
     sources = {}
     for entry in result['files']:
         kind = entry.get('kind')
@@ -306,7 +312,7 @@ def canonical_data(result):
         for index, order, key in detail_records(entry):
             cells = detail_data(entry, index, order, key, groups)
             # Apply the cell character limit to the shared values before rendering.
-            for header in REVIEW_FIELDS['screenshot' if kind in IMAGE_KINDS else kind].values():
+            for header in REVIEW_FIELDS[kind].values():
                 for name in (header, EDITABLE[kind][header]):
                     if isinstance(cells[name], str):
                         cells[name] = cells[name][:32767]
@@ -498,6 +504,8 @@ def business_sheet(ws, records, fs, kind, layout_version, business_layout):
                   else (12, 17, 26, 45, 22, 17, 15, 22, 36, 42, 36))
         styles = {'项目名称': 'items', '价税合计（小写）': 'money', REMARK: 'items'}
         wrap = ('项目名称', REMARK)
+    if business_layout and REVIEW in headers:
+        widths += (36,)
     boxes = checkbox_fields(kind)
     styles.update(dict.fromkeys(boxes, 'checkbox'))
     cols = {name: index for index, name in enumerate(headers)}

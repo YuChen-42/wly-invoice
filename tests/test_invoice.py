@@ -17,18 +17,12 @@ SCRIPTS = Path(__file__).resolve().parents[1] / 'wly-invoice-organization' / 'sc
 sys.path.insert(0, str(SCRIPTS))
 
 from business import BUSINESS_TYPES
-from invoice import (MAIN_NS, checkbox_controls, digest, finish, prepare, preview as preview_result,
+from invoice import (MAIN_NS, checkbox_controls, digest, finish, prepare, preview,
                      publish_directory, read_json, save_json, scan, sheet_notes, sheet_relationships, verify)
 import xlsxwriter
 
 from workbook import (FILE_METRICS, detail_sheet, file_counts, formats,
                       invoice_headers, link, screenshot_headers, source_key, unclassified_sheet)
-
-
-def preview(args):
-    args.review_compatible = getattr(args, 'review_compatible', False)
-    return preview_result(args)
-
 
 class InvoiceWorkflowTest(unittest.TestCase):
     def setUp(self):
@@ -277,9 +271,9 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertEqual((rows.get('B3'), rows.get('C3')), (None, None))
         with ZipFile(final['workbook']) as workbook:
             sheet = workbook.read('xl/worksheets/sheet2.xml')
-            self.assertIn(b'NOT(EXACT($G2,$R2))', sheet)
+            self.assertIn(b'NOT(EXACT($G2,$S2))', sheet)
             self.assertIn(b'ISNUMBER($I2)', sheet)
-            self.assertIn(b'ISNUMBER($S2)', sheet)
+            self.assertIn(b'ISNUMBER($T2)', sheet)
             self.assertIn(b'<hyperlink ref="N2"', sheet)
         root = Path(final['workbook']).parent
         evidence = root / final['files'][0]['evidence']
@@ -546,9 +540,9 @@ class InvoiceWorkflowTest(unittest.TestCase):
         final = finish(Namespace(run=run))
         self.assertEqual(verify(Namespace(run=run)), final)
         rows = self.sheet_values(workbook, 3)
-        self.assertEqual([rows[col + '1'] for col in 'ABCDEFGHIJK'],
+        self.assertEqual([rows[col + '1'] for col in 'ABCDEFGHIJKL'],
                          ['是否计入', '记录编号', '发票号码', '项目名称', '业务类型', '价税合计（小写）',
-                          '解析状态', '是否为替票', '重复标识', '备注', '源文件'])
+                          '解析状态', '是否为替票', '重复标识', '备注', '源文件', '人工审核情况'])
         with ZipFile(workbook) as archive:
             controls = self.form_controls(archive, 3)
             ws = ElementTree.fromstring(archive.read('xl/worksheets/sheet3.xml'))
@@ -564,7 +558,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
             self.assertNotIn('xl/comments1.xml', archive.namelist())
             for index, entry in enumerate(state['files'], 2):
                 self.assertEqual(rows[f'H{index}'], str(int(expected[entry['path']])))
-                self.assertEqual(rows[f'P{index}'], rows[f'H{index}'])
+                self.assertEqual(rows[f'Q{index}'], rows[f'H{index}'])
                 self.assertEqual(rows[f'E{index}'], '待判断')
                 self.assertEqual(cells[f'H{index}'].get('t'), 'b')
                 self.assertTrue(rows[controls[f'H{index}']] == rows[f'H{index}'])
@@ -748,7 +742,17 @@ class InvoiceWorkflowTest(unittest.TestCase):
         preview(Namespace(run=run, parsed=run / 'parsed.json'))
         final = finish(Namespace(run=run))
         self.assertEqual(verify(Namespace(run=run)), final)
-        self.assertNotIn('review_workbench', final)
+        self.assertIn('review_workbench', final)
+        self.assertIn('review_workbench_import', final)
+        html = Path(final['workbook']).parent / '审核工作台' / '发票审核.html'
+        payload = json.loads(re.search(r'<script id="preloaded-review"[^>]*>([^<]+)</script>',
+                                       html.read_text(encoding='utf-8'))[1])
+        nonstandard = [row for row in payload['records'] if row['kind'] == 'nonstandard']
+        self.assertEqual(len(nonstandard), final['nonstandard_rows'])
+        self.assertEqual(nonstandard[0]['excel'], {'sheet': '非标准图片明细', 'row': 2,
+                                                  'cells': {'merchant': 'B2', 'products': 'C2', 'paid': 'I2',
+                                                            'status': 'O2', 'id': 'E2'}})
+        self.assertEqual(nonstandard[0]['status'], '未审核')
         self.assertEqual((final['screenshot_rows'], final['invoice_rows'], final['unclassified_files']), (1, 2, 3))
         workbook_path = Path(final['workbook'])
         rows = self.sheet_values(workbook_path, 5)
@@ -825,7 +829,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertEqual([rows[cell] for cell in ('A18', 'D18', 'I18', 'K18', 'M18')],
                          ['1', '专业服务', '15', '无需替票', '保留非标准备注'])
         self.assertTrue(all(rows[f'A{i}'] == '0' for i in range(2, 18)))
-        self.assertEqual(rows['V18'], '商品采购')
+        self.assertEqual(rows['W18'], '商品采购')
         summary = self.sheet_values(after['workbook'], 1)
         self.assertEqual([float(summary[cell]) for cell in ('H13', 'H19', 'A10', 'F10')], [2, 15, 20, 20])
         self.assertEqual(after['nonstandard_rows'], 17)
@@ -1046,13 +1050,15 @@ class InvoiceWorkflowTest(unittest.TestCase):
                 self.assertEqual(workbook.read_bytes(), original)
 
     def test_legacy_v8_five_sheet_layout_with_no_nonstandard_rows(self):
-        from workbook import REVIEW_V1_2_LAYOUT
+        from workbook import BUSINESS_LAYOUT, REVIEW_V1_2_LAYOUT
 
         files = {'order.png': b'screenshot', 'unknown.jpg': b'unclassified'}
         kinds = {'order.png': 'screenshot', 'unknown.jpg': 'unclassified'}
         parsed = {'order.png': {'platform': '演示', 'orders': [{'amount': '5'}]}}
         run, _, _ = self.prepare_mixed(files, kinds, parsed)
-        with patch('invoice.EVIDENCE_DIRECTORY', '证据文件'):
+        with (patch('invoice.EVIDENCE_DIRECTORY', '证据文件'),
+              patch('workbook.BUSINESS_REVIEW_LAYOUT', BUSINESS_LAYOUT),
+              patch('workbook.has_review_columns', return_value=False)):
             result = preview(Namespace(run=run, parsed=run / 'parsed.json'))
         workbook = Path(result['workbook'])
         original = workbook.read_bytes()
@@ -1101,16 +1107,17 @@ class InvoiceWorkflowTest(unittest.TestCase):
         initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
         workbook = initial['workbook']
         rows = self.sheet_values(workbook, 2)
-        self.assertEqual([rows[col + '1'] for col in 'ABCDEFGHIJKLMN'],
+        self.assertEqual([rows[col + '1'] for col in 'ABCDEFGHIJKLMNO'],
                          ['是否计入', '店铺名称', '商品名称', '业务类型', '记录编号', '来源文件编号', '平台名称',
-                          '订单拆分状态', '实际支付金额', '金额识别状态', '替票状态', '重复标识', '备注', '源文件'])
+                          '订单拆分状态', '实际支付金额', '金额识别状态', '替票状态', '重复标识', '备注', '源文件',
+                          '人工审核情况'])
         self.assertEqual((rows['D2'], rows['D3']), ('待判断', '待判断'))
         self.assertEqual((rows['K2'], rows['K3']), ('需要替票', '需要替票'))
         self.assertEqual((rows['M2'], rows['M3']), (None, None))
         with ZipFile(workbook) as archive:
             styles = ElementTree.fromstring(archive.read('xl/styles.xml'))
             dxfs = styles.find(f'{MAIN_NS}dxfs')
-            for number, visible in [(2, 14), (3, 11)]:
+            for number, visible in [(2, 15), (3, 12)]:
                 doc = ElementTree.fromstring(archive.read(f'xl/worksheets/sheet{number}.xml'))
                 pane = doc.find(f'.//{MAIN_NS}pane')
                 self.assertEqual((pane.get('xSplit'), pane.get('ySplit')), ('1', '1'))
@@ -1128,7 +1135,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
                 for gray in grays:
                     self.assertEqual(dxfs[int(gray.get('dxfId'))].find(f'.//{MAIN_NS}bgColor').get('rgb'), 'FFEEF0F2')
                 if number == 2:
-                    yellow = next(rule for rule in rules if 'EXACT($K2,$T2)' in rule.findtext(f'{MAIN_NS}formula'))
+                    yellow = next(rule for rule in rules if 'EXACT($K2,$U2)' in rule.findtext(f'{MAIN_NS}formula'))
                     for state, color in [('需要替票', 'FFFCE4D6'), ('待确认', 'FFDDEBF7'), ('无需替票', 'FFE2F0D9')]:
                         rule = next(rule for rule in rules if rule.findtext(f'{MAIN_NS}formula') == f'$K2="{state}"')
                         self.assertEqual(dxfs[int(rule.get('dxfId'))].find(f'.//{MAIN_NS}bgColor').get('rgb'), color)
