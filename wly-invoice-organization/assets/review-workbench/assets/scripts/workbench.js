@@ -68,7 +68,7 @@
   function setBusy(value) {
     busy = value;
     for (const id of ["choose-directory", "choose-workbook", "choose-evidence", "welcome-open",
-      "reset", "skip", "reject", "confirm"]) $(id).disabled = value;
+      "reset", "skip", "reject", "confirm", "backup-progress", "restore-progress"]) $(id).disabled = value;
     $("export").disabled = value || !reviewComplete;
     $("fields").inert = value;
     $("records").inert = value;
@@ -285,7 +285,7 @@
     renderFields(record);
     renderProgress();
     void preview.load(record?.group.key || "", record?.group.name || "",
-      () => ReviewFiles.evidence(record, data.context.directory, fallback), forcePreview);
+      () => data.readEvidence(record, fallback), forcePreview);
   }
 
   function select(key, save = true) {
@@ -297,34 +297,31 @@
   }
 
   async function loadWorkbook(file, context, folder = null) {
-    const bytes = await file.arrayBuffer();
-    let book;
-    try {
-      book = ReviewWorkbook.open(bytes);
-    } catch (error) {
-      throw new Error(`${error.message} 请使用新版 Skill 重新生成，或选择有效的审核完成版。`, { cause: error });
-    }
-    const fingerprint = await ReviewStorage.fingerprint(bytes);
+    await activate(await ExcelImportAdapter(file, context), context, folder);
+  }
+
+  async function activate(dataset, rememberedSource, folder = null) {
+    const { fingerprint, context, records } = dataset;
     if (data?.fingerprint && failedDrafts.size) {
       throw new Error("当前有未保存的草稿。请重试编辑、确认或重置后，再切换工作簿。");
     }
     const known = await storage.hasDataset(fingerprint);
-    const prior = await storage.fingerprintForName(file.name);
+    const prior = rememberedSource && await storage.fingerprintForName(context.name);
     if (!known && prior && prior !== fingerprint && await choose($("changed-dialog")) !== "start") return;
     const release = data?.fingerprint === fingerprint ? data.release : await ReviewStorage.claim(fingerprint);
     let restored;
     try {
-      await storage.activate(fingerprint, book, context);
-      restored = await storage.restore(fingerprint, book);
+      await storage.activate(fingerprint, dataset, rememberedSource);
+      restored = await storage.restore(fingerprint, dataset);
     } catch (error) {
       if (release !== data?.release) release();
       throw error;
     }
-    const groups = groupRecords(book.records);
+    const groups = groupRecords(records);
     const order = groups.flatMap(group => group.records);
     const byKey = new Map(order.map(record => [record.key, record]));
     if (data && data.release !== release) data.release();
-    data = { bytes, context, fingerprint, release, groups, order, byKey };
+    data = { ...dataset, release, groups, order, byKey };
     if (context.directory) knownDirectory = context.directory;
     ReviewStorage.tabFingerprint(fingerprint);
     failedDrafts.clear();
@@ -337,8 +334,9 @@
     });
     $("welcome").hidden = true;
     $("work-area").hidden = false;
-    $("workbook-name").textContent = file.name;
-    $("workbook-name").title = file.name;
+    $("progress-tools").hidden = false;
+    $("workbook-name").textContent = context.name;
+    $("workbook-name").title = context.name;
     notice("save-status", known ? "已恢复本地草稿" : "工作簿已加载");
     const incompleteMetadata = order.filter(({ draft }) => category(draft.status) === "passed"
       && Boolean(draft.unknown.length) !== passed.slice(2).includes(draft.status));
@@ -411,6 +409,38 @@
   });
   $("choose-workbook").addEventListener("click", () => $("workbook-input").click());
   $("choose-evidence").addEventListener("click", () => $("evidence-input").click());
+  $("backup-progress").addEventListener("click", () => void doLoad(async () => {
+    $("progress-tools").open = false;
+    const records = data.order.map(({ key, draft, lastConfirmed }) => ({ key, draft, lastConfirmed }));
+    const backup = { schema: ReviewStorage.schema, fingerprint: data.fingerprint, selected, records };
+    ReviewFiles.downloadFile(JSON.stringify(backup), "发票审核草稿.json", "application/json");
+    notice("action-message", "已发起下载审核草稿备份。");
+  }));
+  $("restore-progress").addEventListener("click", () => {
+    $("progress-tools").open = false;
+    $("progress-input").click();
+  });
+  $("progress-input").addEventListener("change", event => {
+    const file = event.target.files[0];
+    event.target.value = "";
+    if (!file) return;
+    void doLoad(async () => {
+      let backup;
+      try {
+        backup = JSON.parse(await file.text());
+      } catch {
+        throw new Error("无法读取审核草稿备份。请选择工作台导出的 JSON 文件。");
+      }
+      const snapshots = ReviewStorage.readBackup(backup, data.fingerprint, data.byKey);
+      if (!window.confirm("将用备份替换当前工作簿的本地审核草稿和最近确认结果。继续恢复？")) return;
+      await storage.restoreBackup(data.fingerprint, backup.selected, snapshots);
+      for (const [key, snapshot] of snapshots) Object.assign(data.byKey.get(key), snapshot);
+      failedDrafts.clear();
+      notice("save-status", "已恢复备份草稿");
+      notice("action-message", "");
+      select(backup.selected, false);
+    });
+  });
   $("workbook-input").addEventListener("change", event => {
     const file = event.target.files[0];
     event.target.value = "";
@@ -517,7 +547,7 @@
         }
       }
       await new Promise(resolve => setTimeout(resolve, 0));
-      const result = ReviewWorkbook.exportCopy(data.bytes, data.order);
+      const result = await ReviewWorkbook.exportCopy(data.bytes, data.order);
       if (canWrite) {
         try {
           const name = await ReviewFiles.write(directory, result);
@@ -555,6 +585,14 @@
     }
     try {
       storage = await ReviewStorage.connect();
+      const payload = $("preloaded-review").textContent;
+      const workbook = $("preloaded-xlsx").textContent;
+      if (payload || workbook) {
+        await activate(await PreloadedDataAdapter(JSON.parse(payload), workbook), null);
+        $("preloaded-review").remove();
+        $("preloaded-xlsx").remove();
+        return;
+      }
       if (directorySupported && hint) {
         const key = await ReviewStorage.fingerprint(new TextEncoder().encode(hint));
         pickerId = `wly-result-${key.slice(0, 20)}`;

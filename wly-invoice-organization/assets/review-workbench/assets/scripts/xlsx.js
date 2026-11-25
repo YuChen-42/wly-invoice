@@ -233,11 +233,17 @@ globalThis.ReviewWorkbook = (() => {
       const source = kind === "screenshot" ? value("来源文件编号") : id;
       check(source, `「${name}」的 ${id} 缺少来源文件编号。`);
       const key = `${kind}:${id}`;
+      const targets = [...fields[kind], { id: "status", header: statusHeader }, { id: "id", header: "记录编号" }];
+      const excel = {
+        sheet: name, row: index,
+        cells: Object.fromEntries(targets.map(field => [field.id, headers.get(field.header) + index])),
+      };
       records.push({
         details: {
           key, id, kind, source, target: hyperlinks.get(linkAddress) || "",
           displayName: value("源文件"),
           split: kind === "screenshot" && value("订单拆分状态") === "待人工拆分",
+          excel,
         },
         original, values, status,
       });
@@ -385,7 +391,7 @@ globalThis.ReviewWorkbook = (() => {
     return path;
   }
 
-  function exportCopy(bytes, records) {
+  async function exportCopy(bytes, records) {
     // Resolve worksheet paths, headers and row IDs anew from the original workbook bytes.
     const book = open(bytes);
     const updates = new Map(records.map(record => [record.key, record]));
@@ -401,6 +407,12 @@ globalThis.ReviewWorkbook = (() => {
       const cellsChanged = [];
       for (const base of sheet.records) {
         const record = updates.get(base.details.key);
+        const original = base.details.excel;
+        const mapped = record.excel;
+        check(mapped?.sheet === original.sheet && mapped.row === original.row
+          && Object.entries(original.cells).every(([field, address]) => mapped.cells?.[field] === address)
+          && fields[kind].every(field => record.original[field.id] === base.original[field.id]),
+        `记录 ${record.id} 的来源或 Excel 定位与原工作簿不匹配。`);
         const status = record.draft.status;
         if (status !== rejected && status !== Review.confirm(record).status) {
           throw new Error(`记录 ${record.id} 的人工审核情况需要重新确认。`);
@@ -453,7 +465,9 @@ globalThis.ReviewWorkbook = (() => {
     const metaPath = writeMeta(book, book.parts, records, edits);
     const output = { ...book.parts };
     for (const [path, source] of edits) output[path] = fflate.strToU8(source);
-    const result = fflate.zipSync(output, { level: 6 });
+    const zip = new JSZip();
+    for (const [path, content] of Object.entries(output)) zip.file(path, content, { createFolders: false });
+    const result = await zip.generateAsync({ type: "uint8array", compression: "DEFLATE", compressionOptions: { level: 6 } });
     const reopened = open(result);
     const same = (a, b) => a.length === b.length && a.every((value, index) => value === b[index]);
     check(Object.keys(output).length === Object.keys(reopened.parts).length

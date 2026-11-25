@@ -83,7 +83,7 @@ try {
   await textIs("#copy-status", "已选中目录路径");
   assert.ok(await page.locator("#suggested-directory").evaluate(input =>
     input.selectionStart === 0 && input.selectionEnd === input.value.length));
-  const results = await page.evaluate(bytes => {
+  const results = await page.evaluate(async bytes => {
     const xlsx = new Uint8Array(bytes);
     const base = ReviewWorkbook.open(xlsx);
     const sheet = "xl/worksheets/sheet2.xml";
@@ -129,7 +129,7 @@ try {
       if (record.id === "IMG-001-01") record.draft = Review.update(record, Review.fields.screenshot[0], "验收店铺");
       record.draft = Review.confirm(record);
     }
-    const remappedExport = ReviewWorkbook.open(ReviewWorkbook.exportCopy(movedBytes, remapped.records.reverse()));
+    const remappedExport = ReviewWorkbook.open(await ReviewWorkbook.exportCopy(movedBytes, remapped.records.reverse()));
     const clearing = base.records[2];
     clearing.draft = Review.update(clearing, Review.fields.invoice[2], "", true);
     const tail = base.records[3];
@@ -150,12 +150,12 @@ try {
     const legacyBook = ReviewWorkbook.open(legacyBytes);
     let blockedPending;
     try {
-      ReviewWorkbook.exportCopy(legacyBytes, legacyBook.records);
+      await ReviewWorkbook.exportCopy(legacyBytes, legacyBook.records);
     } catch (error) {
       blockedPending = error.message;
     }
     for (const record of legacyBook.records) record.draft = Review.reject(record);
-    const legacyExport = ReviewWorkbook.open(ReviewWorkbook.exportCopy(legacyBytes, legacyBook.records));
+    const legacyExport = ReviewWorkbook.open(await ReviewWorkbook.exportCopy(legacyBytes, legacyBook.records));
     const textMoney = fflate.unzipSync(xlsx);
     edit(textMoney, sheet, doc => {
       const paid = cell(doc, "H2");
@@ -169,7 +169,7 @@ try {
       if (!record.draft.values[money.id]) record.draft = Review.update(record, money, "", true);
       record.draft = Review.confirm(record);
     }
-    const textMoneyExport = ReviewWorkbook.open(ReviewWorkbook.exportCopy(textMoneyBytes, textMoneyBook.records));
+    const textMoneyExport = ReviewWorkbook.open(await ReviewWorkbook.exportCopy(textMoneyBytes, textMoneyBook.records));
     return {
       paths, rejected,
       remappedMerchant: remappedExport.records[0].draft.values.merchant,

@@ -14,24 +14,24 @@
 
 ## 选择 Python 环境
 
-1. 检查当前可用的 Python，选用 Python 3.11 或更新版本。验证 `xlsxwriter` 可导入，版本符合 Skill 目录中 `requirements.txt` 的约束。满足时直接复用该解释器。
+1. 检查当前可用的 Python，选用 Python 3.11 或更新版本。验证 `xlsxwriter`、`pypdfium2`、`PIL` 和 `pillow_heif` 可导入，版本符合 Skill 目录中 `requirements.txt` 的约束。满足时直接复用该解释器。
 2. 当前环境的 Python 版本或必需依赖不符合要求时，优先检查已有的 Skill 专用虚拟环境。版本和依赖满足时直接复用。已有专用环境的 Python 版本符合要求时，仅补齐缺失或版本不符的依赖。
 3. 找不到可用的专用环境时，用可用的 Python 3.11+ 在工作目录或 Agent 管理的可复用环境位置创建一个专用虚拟环境。选用稳定路径，后续运行继续复用。依赖安装限于选定的虚拟环境，并由该环境自己的 Python 执行。
 
-`XlsxWriter` 是生成和校验工作簿的必需依赖，使用 3.2.2 或更新的兼容版本。`pypdf` 只在 Agent 选用它提取 PDF 文本时需要，也可以使用 Agent 自身的读取能力或本机已有的工具。安装前按 Skill 根目录下 `requirements.txt` 的对应条目核对版本约束。
+`XlsxWriter` 用于生成和校验工作簿。`pypdfium2`、Pillow 和 `pillow-heif` 为预载工作台生成 PDF、TIFF 和 HEIF 的 PNG 预览。`pypdf` 供 Agent 选择提取 PDF 文本时使用。安装前按 Skill 根目录下 `requirements.txt` 的对应条目核对版本约束。
 
 下面是检查解释器和必需依赖的示例。将占位符替换为实际绝对路径。Windows PowerShell 调用带引号的解释器路径时，在命令开头加 `&`，例如 `& "$pythonExe" -B --version`。
 
 ```text
 "<Python 绝对路径>" -B -c "import sys; print(sys.executable); print(sys.version.split()[0])"
-"<Python 绝对路径>" -B -c "import xlsxwriter; print(xlsxwriter.__version__)"
+"<Python 绝对路径>" -B -c "from importlib.metadata import version; print({name: version(name) for name in ('XlsxWriter', 'pypdfium2', 'Pillow', 'pillow-heif')})"
 ```
 
 需要创建专用环境时，可以使用以下命令。`venv` 创建的解释器位于 Windows 的 `Scripts\python.exe` 或 macOS 和 Linux 的 `bin/python`。如果 Python 发行版未附带 `venv` 或 `pip`，Agent 可用本机已有的环境管理工具，并使用该环境实际的解释器路径。
 
 ```text
 "<基础 Python 绝对路径>" -B -m venv "<专用环境绝对路径>"
-"<专用环境 Python 绝对路径>" -B -m pip install "XlsxWriter>=3.2.2,<4"
+"<专用环境 Python 绝对路径>" -B -m pip install -r "<Skill 根目录>/requirements.txt"
 ```
 
 ## 选择解析工具
@@ -39,7 +39,7 @@
 - 处理图片时，优先使用 Agent 自身的视觉能力。无法直接读取时，选用环境已有的图像工具。仍然无法读取时，标记待人工处理。
 - 处理 PDF 时，优先使用 Agent 或环境已有的工具提取文本层。缺少文本层或内容顺序不可靠时，先尝试 Agent 自身的 PDF 页面视觉读取能力，再尝试环境已有的 PDF 渲染工具。仍然无法读取时，标记待人工处理。
 
-将转换和渲染的临时文件保存到工作目录。分类不明的图片和 PDF 填 `unclassified` 并说明原因。该来源只归档到 `证据文件/待分类/<来源编号>/<原始文件名>`，在第四张“待分类文件”工作表展示。类型已确认的文件继续保留记录，把无法可靠读取的字段填为 `null` 并写明原因。
+将识别阶段的临时文件保存到工作目录。分类不明的图片和 PDF 填 `unclassified` 并说明原因。该来源归档到 `evidence/待分类/<来源编号>/<原始文件名>`，在第四张“待分类文件”工作表展示。类型已确认的文件继续保留记录，把无法可靠读取的字段填为 `null` 并写明原因。
 
 若本地环境已有符合要求的 `pypdf`，可用以下命令提取文本。
 
@@ -60,11 +60,11 @@
 ```
 
 - `scan` 返回来源 `id`、相对路径和候选标记，并记录可读原件的校验值。按相对路径从输入目录打开文件。先分类并写入 `classification.json`，然后执行 `prepare`，再逐个解析已确认类型的文件并写入 `parsed.json`。
-- `preview` 按每个来源归档可读证据，识别重复与冲突，生成含明细和总览的工作簿，并将静态审核工作台及其离线依赖复制到结果目录。新增业务记录在「是否计入」列默认选中。重复和冲突行使用同一规则。
+- `preview` 按每个来源归档可读证据，识别重复与冲突，从同一份标准业务数据生成工作簿和预载 HTML。工作簿字节从生成过程直接嵌入预载入口。PDF、TIFF 和 HEIF 的 PNG 预览写入 `preview/`。新增业务记录在「是否计入」列默认选中。重复和冲突行使用同一规则。
 - `finish` 校验原件、证据和工作簿后确认本次结果。已有新版审核列且尚无「审核工作台」目录的结果会补齐工作台。用户直接在 Excel 调整统计勾选。
 - `verify` 再次对照扫描清单，核对所有原始输入、逐文件处理结果、四张表的字段、复选框结构、三元下拉框、条件格式、异常 Notes、重复标识和相对链接。较早的三表及四表结果也可按原布局校验。
-- 交付 `发票汇总.xlsx`、`证据文件/` 和 `审核工作台/`。移动或打包时保留完整结果目录及相对结构。
-- `finish` 和 `verify` 成功后，命令报告中的 `review_workbench` 链接指向本次结果目录内的 `审核工作台/index.html`。使用 Chrome 或 Edge 打开链接。首次可复制页面显示的结果目录路径，在选择窗口粘贴后授权读取。后续使用同一批次时优先恢复该目录。目录授权不可用时可以分别选择 Excel 和证据文件夹。详见 [审核工作台](../assets/review-workbench/README.md)。
+- 交付 `发票汇总.xlsx`、`evidence/`、有转换预览时的 `preview/` 和 `审核工作台/`。移动或打包时保留完整结果目录及相对结构。
+- `finish` 和 `verify` 成功后，`review_workbench` 指向本次结果的 `审核工作台/发票审核.html`，在 Chrome 或 Edge 打开即可直接审核。`review_workbench_import` 指向 `审核工作台/index.html`，用于选择任意受支持的 Excel 及证据。旧批次保留原有导入入口。详见 [审核工作台](../assets/review-workbench/README.md)。
 
 在 WPS 桌面版打开工作簿并点击明细表中的表单复选框。控件关联独立的 Boolean 单元格。明细表保持可筛选、可排序，排序后控件仍属于原记录。
 

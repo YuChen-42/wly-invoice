@@ -1,5 +1,7 @@
 from argparse import Namespace
+from base64 import b64decode
 from io import BytesIO
+import json
 from pathlib import Path
 import os
 import re
@@ -108,13 +110,29 @@ class InvoiceWorkflowTest(unittest.TestCase):
         workbench = path.parent / '审核工作台'
         template = SCRIPTS.parent / 'assets' / 'review-workbench'
         self.assertEqual(
-            {file.relative_to(workbench): file.read_bytes() for file in workbench.rglob('*') if file.is_file()},
+            {file.relative_to(workbench): file.read_bytes() for file in workbench.rglob('*')
+             if file.is_file() and file.name != '发票审核.html'},
             {file.relative_to(template): file.read_bytes() for file in template.rglob('*') if file.is_file()},
         )
+        html = (workbench / '发票审核.html').read_text(encoding='utf-8')
+        embedded = re.search(r'<script id="preloaded-xlsx"[^>]*>([^<]+)</script>', html)[1]
+        self.assertEqual(b64decode(embedded, validate=True), old)
+        data = json.loads(re.search(r'<script id="preloaded-review"[^>]*>([^<]+)</script>', html)[1])
+        self.assertEqual(data['datasetId'], digest(path))
+        first = data['records'][0]
+        self.assertEqual(first['key'], 'screenshot:IMG-002-01')
+        self.assertEqual(first['values']['paid'], 0)
+        self.assertEqual(first['original'], first['values'])
+        self.assertEqual(first['excel'], {'sheet': '截图订单明细', 'row': 2,
+                                          'cells': {'merchant': 'B2', 'products': 'C2', 'paid': 'H2',
+                                                    'status': 'N2', 'id': 'D2'}})
+        self.assertEqual(data['sources'][first['sourceId']]['pages'], ['evidence/图片截图/演示平台_001.png'])
+        self.assertIn('PDF 页面转换失败', data['sources'][data['records'][-1]['sourceId']]['error'])
         result = finish(Namespace(run=run))
         self.assertEqual(verify(Namespace(run=run)), result)
         self.assertEqual(finish(Namespace(run=run)), result)
-        self.assertEqual(result['review_workbench'], (workbench / 'index.html').as_uri())
+        self.assertEqual(result['review_workbench'], (workbench / '发票审核.html').as_uri())
+        self.assertEqual(result['review_workbench_import'], (workbench / 'index.html').as_uri())
         self.assertEqual(path.read_bytes(), old)
         self.assertEqual((result['screenshot_rows'], result['invoice_rows']), (7, 4))
         self.assertEqual([result[name] for name in ('duplicate_screenshot_groups', 'duplicate_screenshot_records',
@@ -125,7 +143,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
                 self.assertEqual((path.parent / file['evidence']).read_bytes(), self.input_bytes[file['source']])
         self.assertNotIn('representative', str(state))
         with ZipFile(path) as workbook:
-            self.assertIn(r'证据文件\图片截图\演示平台_001.png',
+            self.assertIn(r'evidence\图片截图\演示平台_001.png',
                           workbook.read('xl/worksheets/_rels/sheet2.xml.rels').decode())
             self.assertIn('duplicate%20%231.pdf', workbook.read('xl/worksheets/_rels/sheet3.xml.rels').decode())
         self.assert_originals_unchanged()
@@ -355,7 +373,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
             if item['source'] in ('receipt.png', 'other.txt'):
                 continue
             name = Path(item['source']).name
-            self.assertEqual(item['evidence'], f"证据文件/待分类/{item['id']}/{name}")
+            self.assertEqual(item['evidence'], f"evidence/待分类/{item['id']}/{name}")
             self.assertEqual((root / item['evidence']).read_bytes(), files[item['source']])
         self.assertEqual(self.sheet_values(final['workbook'], 4)['B1'], '原始文件名')
         self.assertEqual(self.sheet_values(final['workbook'], 4)['B2'], 'same.png')
@@ -363,7 +381,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
         summary = self.sheet_values(final['workbook'], 1)
         self.assertEqual([summary[cell] for cell in ('R30', 'F34', 'F35', 'R32', 'R33')], ['3', '0', '0', '1', '0'])
         with ZipFile(final['workbook']) as workbook:
-            self.assertIn('证据文件\\待分类\\SRC-001\\same.png'.encode(),
+            self.assertIn('evidence\\待分类\\SRC-001\\same.png'.encode(),
                           workbook.read('xl/worksheets/_rels/sheet4.xml.rels'))
             self.assertIn(b'FFD5DEE8', workbook.read('xl/styles.xml'))
             self.assertIn(b'FFFFF2CC', workbook.read('xl/styles.xml'))
@@ -402,7 +420,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
                          (None, None, '待人工核实', '待判断'))
         root = Path(final['workbook']).parent
         for item in final['files']:
-            self.assertEqual(item['evidence'], f"证据文件/标准发票/{item['source']}")
+            self.assertEqual(item['evidence'], f"evidence/标准发票/{item['source']}")
             self.assertEqual((root / item['evidence']).read_bytes(), files[item['source']])
 
     def test_bad_screenshot_group_and_numberless_invoices_are_protected(self):
@@ -801,7 +819,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
                         ws.write(row, cols['来源匹配键'], source_key(entry))
                         ws.write_formula(row, cols['统计计入'], '="待核实"', None, ('是', '否', '待核实')[(row - 1) % 3])
                         ws.write_comment(row, cols['是否为替票'], '旧版替票说明')
-                    link(ws, row, cols['源文件'], entry, fs)
+                    link(ws, row, cols['源文件'], entry.get('evidence'), fs)
             if version >= 2:
                 ws = book.add_worksheet('待分类文件')
                 unclassified_sheet(ws, [entry for entry in state['files'] if entry.get('kind') == 'unclassified'], fs)

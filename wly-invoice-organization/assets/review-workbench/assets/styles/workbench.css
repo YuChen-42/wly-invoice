@@ -63,6 +63,16 @@ textarea { resize: none; }
 .save-status, .progress { color: var(--muted); font-size: 13px; }
 .save-status:empty, .progress:empty { display: none; }
 .progress { font-variant-numeric: tabular-nums; }
+.progress-tools { position: relative; }
+.progress-tools summary {
+  padding: 8px 10px; border-radius: 6px; cursor: pointer; white-space: nowrap;
+}
+.progress-tools summary:hover, .progress-tools[open] summary { background: #edf3f7; }
+.progress-tools > div {
+  position: absolute; top: calc(100% + 4px); right: 0; z-index: 1;
+  display: grid; gap: 4px; padding: 5px; background: white;
+  border: 1px solid var(--line); border-radius: 6px;
+}
 .save-status[data-error="true"], .error { color: var(--danger); }
 @media (max-width: 1120px) {
   .topbar { flex-direction: column; align-items: stretch; }

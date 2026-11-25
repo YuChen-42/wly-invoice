@@ -3,11 +3,13 @@
   "type": "module",
   "scripts": {
     "vendor": "node vendor.mjs",
-    "test": "node browser.mjs"
+    "test": "node browser.mjs && node preloaded.mjs",
+    "test:preloaded": "node preloaded.mjs"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
     "fflate": "0.8.3",
+    "jszip": "3.10.1",
     "pdfjs-dist": "6.5.438",
     "playwright-core": "1.65.1"
   }

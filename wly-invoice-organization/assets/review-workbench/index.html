@@ -5,11 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>发票识别核对</title>
   <link rel="stylesheet" href="assets/styles/workbench.css">
+  <script id="preloaded-review" type="application/json"></script>
+  <script id="preloaded-xlsx" type="application/octet-stream"></script>
   <script defer src="assets/vendor/fflate.js"></script>
+  <script defer src="assets/vendor/jszip.js"></script>
   <script defer src="assets/scripts/review.js"></script>
   <script defer src="assets/scripts/xlsx.js"></script>
   <script defer src="assets/scripts/storage.js"></script>
   <script defer src="assets/scripts/files.js"></script>
+  <script defer src="assets/scripts/adapters.js"></script>
   <script defer src="assets/scripts/preview.js"></script>
   <script defer src="assets/scripts/workbench.js"></script>
 </head>
@@ -22,6 +26,13 @@
     <div class="toolbar">
       <span id="save-status" class="save-status" role="status"></span>
       <span id="progress" class="progress"></span>
+      <details id="progress-tools" class="progress-tools" hidden>
+        <summary>审核草稿</summary>
+        <div>
+          <button id="backup-progress" type="button">备份审核草稿</button>
+          <button id="restore-progress" type="button">恢复审核草稿</button>
+        </div>
+      </details>
       <button id="choose-directory" type="button">打开结果目录</button>
       <button id="choose-workbook" type="button">选择 Excel</button>
       <button id="choose-evidence" type="button">选择证据文件夹</button>
@@ -29,6 +40,7 @@
     </div>
     <input id="workbook-input" type="file" accept=".xlsx" hidden>
     <input id="evidence-input" type="file" webkitdirectory multiple hidden>
+    <input id="progress-input" type="file" accept=".json,application/json" hidden>
   </header>
 
   <main id="main">
