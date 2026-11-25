@@ -74,26 +74,37 @@
         </div>
         <div id="records" class="record-list"></div>
       </aside>
-      <section class="review-pane" aria-label="当前记录">
-        <div class="preview">
-          <div class="section-bar">
-            <h2>源文件预览</h2>
+      <div class="review-pane">
+        <section class="preview" aria-labelledby="preview-title">
+          <div class="section-bar preview-header">
+            <h2 id="preview-title">源文件预览</h2>
             <span id="preview-name" class="filename"></span>
-            <div id="pages" class="pages" hidden>
-              <button id="previous-page" type="button" aria-label="上一页">上一页</button>
-              <span id="page-number" aria-live="polite"></span>
-              <button id="next-page" type="button" aria-label="下一页">下一页</button>
+            <div class="preview-controls">
+              <div id="pages" class="pages" hidden>
+                <button id="previous-page" type="button" aria-label="上一页">上一页</button>
+                <span id="page-number" aria-live="polite"></span>
+                <button id="next-page" type="button" aria-label="下一页">下一页</button>
+              </div>
+              <div class="zoom-tools" role="group" aria-label="预览缩放">
+                <button id="zoom-out" type="button" title="缩小" aria-label="缩小" disabled>−</button>
+                <button id="zoom-in" type="button" title="放大" aria-label="放大" disabled>+</button>
+                <button id="zoom-fit" type="button" disabled>适合窗口</button>
+                <button id="zoom-actual" type="button" title="实际大小" disabled>100%</button>
+              </div>
             </div>
           </div>
-          <div id="preview-canvas" class="preview-canvas">
-            <div id="preview-media" class="preview-media" hidden></div>
+          <div id="preview-canvas" class="preview-canvas" tabindex="0" role="region" aria-label="源文件内容">
+            <div id="preview-stage" class="preview-stage" hidden>
+              <div id="preview-media" class="preview-media"></div>
+            </div>
             <div id="preview-message" class="preview-message" role="status">选择记录以预览源文件</div>
           </div>
-        </div>
+        </section>
         <section class="editor" aria-label="识别数据">
           <div class="section-bar">
             <h2>识别数据</h2>
             <span id="record-id" class="record-id"></span>
+            <span id="record-type" class="record-type"></span>
             <span id="record-state" class="badge"></span>
           </div>
           <div class="editor-content">
@@ -113,7 +124,7 @@
             </div>
           </footer>
         </section>
-      </section>
+      </div>
     </div>
   </main>
 

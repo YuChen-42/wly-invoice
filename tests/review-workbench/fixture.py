@@ -14,15 +14,15 @@ sys.path.insert(0, str(SKILL / 'scripts'))
 from invoice import finish, prepare, preview, save_json, scan, verify
 
 
-def png():
+def png(height=580):
     def chunk(kind, content):
         return (struct.pack('>I', len(content)) + kind + content
                 + struct.pack('>I', zlib.crc32(kind + content)))
 
-    width, height = 360, 580
+    width = 360
     rows = []
     for y in range(height):
-        color = (42, 81, 102) if y < 70 else (246, 249, 251) if y < 290 else (226, 236, 242)
+        color = (42, 81, 102) if y % 580 < 70 else (246, 249, 251) if y % 580 < 290 else (226, 236, 242)
         rows.append(b'\0' + bytes(color) * width)
     return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>2I5B', width, height, 8, 2, 0, 0, 0))
             + chunk(b'IDAT', zlib.compress(b''.join(rows))) + chunk(b'IEND', b''))
@@ -31,7 +31,7 @@ def png():
 def main(root, business_review=False):
     source = root / 'input'
     source.mkdir(parents=True)
-    (source / '00 订单截图.png').write_bytes(png())
+    (source / '00 订单截图.png').write_bytes(png(1500))
     (source / '01 多页').mkdir()
     (source / '02 单页').mkdir()
     (source / '03 待审核发票').mkdir()

@@ -26,7 +26,10 @@ globalThis.ReviewPreview = (() => {
     }
   }
 
-  function create({ area, media, message, filename, pages, pageNumber, previous, next }) {
+  function create({ area, stage, media, message, filename, pages, pageNumber, previous, next,
+    zoomOut, zoomIn, zoomFit, zoomActual }) {
+    const zoomButtons = [zoomOut, zoomIn, zoomFit, zoomActual];
+    const padding = 2 * parseFloat(getComputedStyle(area).getPropertyValue("--preview-padding"));
     let selected = "";
     let generation = 0;
     let renderGeneration = 0;
@@ -46,8 +49,6 @@ globalThis.ReviewPreview = (() => {
     function release() {
       generation++;
       renderGeneration++;
-      drag = null;
-      clearTimeout(frame);
       if (imageUrl) URL.revokeObjectURL(imageUrl);
       imageUrl = null;
       if (workerUrl) URL.revokeObjectURL(workerUrl);
@@ -67,10 +68,8 @@ globalThis.ReviewPreview = (() => {
       }
       worker = pdfWorker = task = pdf = null;
       rasterPages = null;
-      view = null;
-      media.replaceChildren();
-      media.hidden = pages.hidden = true;
-      area.classList.remove("pannable", "dragging");
+      clearView();
+      pages.hidden = true;
     }
 
     function showMessage(text) {
@@ -78,43 +77,58 @@ globalThis.ReviewPreview = (() => {
       message.hidden = !text;
     }
 
-    function position() {
-      if (!view) return;
-      media.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.scale})`;
-      area.classList.toggle("pannable", view.scale > view.fit * 1.001);
+    function stopDrag() {
+      const id = drag?.id;
+      drag = null;
+      area.classList.remove("dragging");
+      if (id !== undefined && area.hasPointerCapture(id)) area.releasePointerCapture(id);
     }
 
-    function fit() {
-      if (!view) return;
-      const width = Math.max(1, area.clientWidth - 24);
-      const height = Math.max(1, area.clientHeight - 24);
-      const previousFit = view.fit;
-      view.fit = Math.min(width / view.width, height / view.height);
-      if (previousFit && Math.abs(view.scale - previousFit) > 0.0001) {
-        view.scale = Math.max(view.fit, view.scale);
-      } else {
-        view.scale = view.fit;
-        view.x = (area.clientWidth - view.width * view.scale) / 2;
-        view.y = (area.clientHeight - view.height * view.scale) / 2;
-      }
-      position();
+    function clearView() {
+      clearTimeout(frame);
+      stopDrag();
+      view = null;
+      media.replaceChildren();
+      stage.hidden = true;
+      for (const button of zoomButtons) button.disabled = true;
+      area.classList.remove("pannable");
+      area.scrollTo(0, 0);
     }
 
-    function display(node, width, height, keepView) {
-      if (!keepView || view?.width !== width || view?.height !== height) view = { width, height };
-      media.style.width = `${width}px`;
-      media.style.height = `${height}px`;
+    function fitWidth(width) {
+      return Math.max(1, area.clientWidth - padding) / width;
+    }
+
+    function fitWindow(width, height) {
+      // Use the full height because fitting removes any horizontal scrollbar.
+      return Math.min(fitWidth(width), Math.max(1, area.offsetHeight - padding) / height);
+    }
+
+    function layout() {
+      if (view.mode === "width") view.scale = fitWidth(view.width);
+      if (view.mode === "window") view.scale = fitWindow(view.width, view.height);
+      media.style.width = `${view.width * view.scale}px`;
+      media.style.height = `${view.height * view.scale}px`;
+      area.classList.toggle("pannable", area.scrollWidth > area.clientWidth || area.scrollHeight > area.clientHeight);
+    }
+
+    function display(node, width, height, keepView, mode) {
       media.replaceChildren(node);
-      media.hidden = false;
+      stage.hidden = false;
       showMessage("");
-      if (!view.fit) fit();
+      if (keepView) return;
+      view = { width, height, mode, scale: 1 };
+      layout();
+      area.scrollTo(0, 0);
+      for (const button of zoomButtons) button.disabled = false;
     }
 
     async function renderPage(keepView = false) {
       const id = generation;
       const renderId = ++renderGeneration;
       if (rasterPages) {
-        await displayImage(rasterPages[page - 1], filename.textContent, id, renderId);
+        await displayImage(rasterPages[page - 1], filename.textContent, id, renderId,
+          /\.pdf$/i.test(filename.textContent));
         if (id === generation && renderId === renderGeneration) pageControls(rasterPages.length);
         return;
       }
@@ -123,8 +137,7 @@ globalThis.ReviewPreview = (() => {
       const pdfPage = await current.getPage(page);
       if (id !== generation || renderId !== renderGeneration) return;
       const original = pdfPage.getViewport({ scale: 1 });
-      const fitScale = Math.min(area.clientWidth / original.width, area.clientHeight / original.height);
-      const requested = (keepView ? view?.scale || fitScale : fitScale) * devicePixelRatio;
+      const requested = (keepView ? view.scale : fitWindow(original.width, original.height)) * devicePixelRatio;
       const limit = Math.min(4096 / original.width, 4096 / original.height,
         Math.sqrt(10_000_000 / (original.width * original.height)));
       const viewport = pdfPage.getViewport({ scale: Math.min(limit, Math.max(1.5, requested)) });
@@ -136,7 +149,7 @@ globalThis.ReviewPreview = (() => {
       await render.promise;
       if (id !== generation || renderId !== renderGeneration) return;
       render = null;
-      display(canvas, original.width, original.height, keepView);
+      display(canvas, original.width, original.height, keepView, "window");
       pageControls(current.numPages);
     }
 
@@ -147,21 +160,22 @@ globalThis.ReviewPreview = (() => {
       next.disabled = page >= count;
     }
 
-    async function displayImage(source, title, id, renderId = renderGeneration) {
+    async function displayImage(source, title, id, renderId = renderGeneration, pdfPage = false) {
       const image = new Image();
       image.alt = title;
       image.draggable = false;
       image.src = source;
       await image.decode();
       if (id === generation && renderId === renderGeneration) {
-        display(image, image.naturalWidth, image.naturalHeight, false);
+        const { naturalWidth: width, naturalHeight: height } = image;
+        const mode = !pdfPage && height >= width * 2.5 ? "width" : "window";
+        display(image, width, height, false, mode);
       }
     }
 
     function pageFailed(error, id) {
       if (id !== generation || error?.name === "RenderingCancelledException") return;
-      media.hidden = true;
-      view = null;
+      clearView();
       showMessage(`PDF 预览失败：${error.message || error}`);
     }
 
@@ -228,49 +242,82 @@ globalThis.ReviewPreview = (() => {
       if (page + offset < 1 || page + offset > count) return;
       page += offset;
       previous.disabled = next.disabled = true;
+      clearView();
+      showMessage("正在读取源文件…");
       const id = generation;
       void renderPage().catch(error => pageFailed(error, id));
     }
 
-    area.addEventListener("wheel", event => {
-      if (!view) return;
-      event.preventDefault();
+    function refreshPdf() {
+      if (!pdf) return;
+      const id = generation;
+      clearTimeout(frame);
+      frame = setTimeout(() => void renderPage(true).catch(error => pageFailed(error, id)), 140);
+    }
+
+    function center() {
       const bounds = area.getBoundingClientRect();
-      const x = event.clientX - bounds.left;
-      const y = event.clientY - bounds.top;
+      return { clientX: bounds.left + bounds.width / 2, clientY: bounds.top + area.clientHeight / 2 };
+    }
+
+    function zoom(scale, { clientX, clientY } = center()) {
+      const fit = fitWindow(view.width, view.height);
+      const target = Math.min(Math.max(1, fitWidth(view.width)) * 8, Math.max(Math.min(1, fit), scale));
+      if (target === view.scale) return;
+      const old = media.getBoundingClientRect();
+      const ratio = target / view.scale;
+      view.mode = "manual";
+      view.scale = target;
+      layout();
+      const current = media.getBoundingClientRect();
+      area.scrollBy(current.left + (clientX - old.left) * ratio - clientX,
+        current.top + (clientY - old.top) * ratio - clientY);
+      refreshPdf();
+    }
+
+    function fitToWindow() {
+      view.mode = "window";
+      layout();
+      area.scrollTo(0, 0);
+      refreshPdf();
+    }
+
+    zoomOut.addEventListener("click", () => zoom(view.scale / 1.25));
+    zoomIn.addEventListener("click", () => zoom(view.scale * 1.25));
+    zoomFit.addEventListener("click", fitToWindow);
+    zoomActual.addEventListener("click", () => zoom(1));
+    area.addEventListener("wheel", event => {
+      if (!event.ctrlKey) return;
+      event.preventDefault();
+      if (!view) return;
       const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? area.clientHeight : 1);
-      const scale = Math.min(view.fit * 12, Math.max(view.fit, view.scale * Math.exp(-delta * 0.002)));
-      if (scale === view.scale) return;
-      const ratio = scale / view.scale;
-      view.x = x - (x - view.x) * ratio;
-      view.y = y - (y - view.y) * ratio;
-      view.scale = scale;
-      position();
-      if (pdf && !render) {
-        const id = generation;
-        clearTimeout(frame);
-        frame = setTimeout(() => void renderPage(true).catch(error => pageFailed(error, id)), 140);
-      }
+      zoom(view.scale * Math.exp(-delta * 0.002), event);
     }, { passive: false });
+    area.addEventListener("dblclick", event => {
+      if (!view) return;
+      const fit = fitWindow(view.width, view.height);
+      if (view.mode === "manual" && view.scale > fit * 1.001) fitToWindow();
+      else zoom(Math.max(view.scale, fit) * 2, event);
+    });
     area.addEventListener("pointerdown", event => {
-      if (!view || event.button !== 0 || view.scale <= view.fit * 1.001) return;
+      if (event.pointerType !== "mouse" || event.button !== 0 || !stage.contains(event.target)
+        || !area.classList.contains("pannable")) return;
       area.setPointerCapture(event.pointerId);
-      drag = { id: event.pointerId, dx: event.clientX - view.x, dy: event.clientY - view.y };
+      drag = { id: event.pointerId, x: event.clientX + area.scrollLeft, y: event.clientY + area.scrollTop };
       area.classList.add("dragging");
     });
     area.addEventListener("pointermove", event => {
-      if (drag?.id !== event.pointerId || !view) return;
-      view.x = event.clientX - drag.dx;
-      view.y = event.clientY - drag.dy;
-      position();
+      if (drag?.id === event.pointerId) area.scrollTo(drag.x - event.clientX, drag.y - event.clientY);
     });
-    area.addEventListener("lostpointercapture", () => {
-      drag = null;
-      area.classList.remove("dragging");
-    });
+    area.addEventListener("lostpointercapture", stopDrag);
     previous.addEventListener("click", () => changePage(-1));
     next.addEventListener("click", () => changePage(1));
-    new ResizeObserver(fit).observe(area);
+    new ResizeObserver(() => {
+      if (!view) return;
+      const scale = view.scale;
+      layout();
+      if (view.scale !== scale) refreshPdf();
+    }).observe(area, { box: "border-box" });
     return { load };
   }
 

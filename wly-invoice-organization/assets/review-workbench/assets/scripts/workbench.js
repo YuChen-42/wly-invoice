@@ -10,10 +10,12 @@
   const pendingWrites = new Set();
   const failedDrafts = new Set();
   const preview = ReviewPreview.create({
-    area: $("preview-canvas"), media: $("preview-media"), message: $("preview-message"),
+    area: $("preview-canvas"), stage: $("preview-stage"), media: $("preview-media"), message: $("preview-message"),
     filename: $("preview-name"), pages: $("pages"), pageNumber: $("page-number"),
     previous: $("previous-page"), next: $("next-page"),
+    zoomOut: $("zoom-out"), zoomIn: $("zoom-in"), zoomFit: $("zoom-fit"), zoomActual: $("zoom-actual"),
   });
+  const recordTypes = { screenshot: "截图订单", invoice: "标准发票", nonstandard: "非标准图片" };
   let storage, data, knownDirectory, savedDirectory, fallback;
   let pickerId = "wly-invoice-results";
   let selected = null;
@@ -160,8 +162,11 @@
           button.setAttribute("aria-current", String(record.key === selected));
           const [first, second, amount] = fields[record.kind].map(field => record.draft.values[field.id]);
           const line = element("span", "record-line");
-          line.append(element("span", "record-title filename", first || "未识别"),
-            element("span", "record-amount", amount || "未识别"));
+          const title = element("span", "record-title filename", first || "未识别");
+          title.title = first || "";
+          const price = element("span", "record-amount filename", amount || "未识别");
+          price.title = amount || "";
+          line.append(title, price);
           const detail = element("span", "record-detail filename", second || "未识别");
           detail.title = second || "";
           const status = element("span", "badge");
@@ -177,7 +182,8 @@
     if (!fragment.childNodes.length) fragment.append(element("p", "empty-list", "没有匹配的记录"));
     list.replaceChildren(fragment);
     list.scrollTop = scroll;
-    if (focused) [...list.querySelectorAll("[data-focus]")].find(button => button.dataset.focus === focused)?.focus();
+    if (focused) [...list.querySelectorAll("[data-focus]")]
+      .find(button => button.dataset.focus === focused)?.focus({ preventScroll: true });
   }
 
   function renderProgress() {
@@ -233,6 +239,7 @@
     const form = $("fields");
     form.replaceChildren();
     $("record-id").textContent = record?.id || "";
+    $("record-type").textContent = record ? recordTypes[record.kind] : "";
     $("record-state").hidden = !record;
     $("split-warning").hidden = !record?.split;
     $("reset").hidden = $("skip").hidden = !record;
@@ -292,7 +299,13 @@
     if (key) opened.add(data.byKey.get(key).group.key);
     if (save) track(storage.saveSelection(data.fingerprint, key), "selection");
     showRecord();
-    $("records").querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
+    const list = $("records");
+    const active = list.querySelector('[aria-current="true"]');
+    if (active) {
+      const bounds = list.getBoundingClientRect();
+      const row = active.getBoundingClientRect();
+      list.scrollBy(0, Math.min(0, row.top - bounds.top) || Math.max(0, row.bottom - bounds.bottom));
+    }
   }
 
   async function loadWorkbook(file, context, folder = null) {

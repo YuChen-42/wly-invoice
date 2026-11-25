@@ -84,11 +84,19 @@ try {
   await select(image);
   await preview.waitFor();
   assert.match(decodeURIComponent(await preview.getAttribute("src")), /\/evidence\//);
+  const overflow = () => page.locator("#preview-canvas").evaluate(node => ({
+    x: node.scrollWidth - node.clientWidth, y: node.scrollHeight - node.clientHeight,
+  }));
+  if (!process.env.WLY_WORKBOOK) {
+    assert.equal((await overflow()).x, 0);
+    assert.ok((await overflow()).y > 0);
+  }
   const pdf = pdfs.find(record => payload.sources[record.sourceId].pages.length > 1) || pdfs[0];
   await select(pdf);
   await page.waitForFunction(() => document.querySelector("#preview-media img")?.src.includes("/preview/"));
   const pageCount = payload.sources[pdf.sourceId].pages.length;
   await waitText("#page-number", `1 / ${pageCount}`);
+  assert.deepEqual(await overflow(), { x: 0, y: 0 });
   if (pageCount > 1) {
     await page.locator("#next-page").click();
     await waitText("#page-number", `2 / ${pageCount}`);
@@ -105,6 +113,7 @@ try {
       await preview.waitFor();
       await waitText("#page-number", `1 / ${count}`);
       assert.match(decodeURIComponent(await preview.getAttribute("src")), /\/preview\/[^/]+\/1\.png$/);
+      assert.deepEqual(await overflow(), { x: 0, y: 0 });
       if (count > 1) {
         await page.locator("#next-page").click();
         await waitText("#page-number", `2 / ${count}`);
@@ -113,6 +122,7 @@ try {
     const orders = payload.records.filter(record => record.kind === "nonstandard");
     assert.equal(orders.length, 2);
     await select(orders[0]);
+    await waitText("#record-type", "非标准图片");
     const group = page.locator(`[data-focus="group:nonstandard:${orders[0].source}"]`);
     assert.match(await group.textContent(), /2 条/);
     await select(orders[1]);
