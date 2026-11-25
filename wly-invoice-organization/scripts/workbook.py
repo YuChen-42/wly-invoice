@@ -26,14 +26,17 @@ INVOICE_SUMMARY_LAYOUT = 5
 UNCLASSIFIED = ('来源文件编号', '原始文件名', '文件格式', '文件大小', '分类状态', '异常原因', '源文件')
 SHEET_NAMES = ('统计总览', '截图订单明细', '标准发票明细', '待分类文件')
 MANUAL_LAYOUT = 6
-LAYOUT_VERSION = 7
+REVIEW_LAYOUT = 7
+REVIEW_V1_2_LAYOUT = 8
+LAYOUT_VERSION = REVIEW_V1_2_LAYOUT
 INCLUDE = '是否计入'
 REPEAT = '重复标识'
 REMARK = '备注'
 ROW_KEY = '行匹配键'
 CHECKBOX_INDEX = '控件序号'
 REVIEW = '人工审核情况'
-REVIEW_STATES = ('未审核', '核对无误', '修改后确认', '核对完成（存在无法确定项）', '修改后确认（存在无法确定项）')
+REVIEW_STATES_V1_1 = ('未审核', '核对无误', '修改后确认', '核对完成（存在无法确定项）', '修改后确认（存在无法确定项）')
+REVIEW_STATES = (*REVIEW_STATES_V1_1, '审核不通过')
 SCREEN_VISIBLE = (INCLUDE, *SCREEN_ORDER_NAMES, *SCREEN[:7], REPEAT, REMARK, '源文件')
 INVOICE_VISIBLE = (INCLUDE, *INVOICE[:5], INVOICE_CHECKBOX, REPEAT, REMARK, '源文件')
 SCREEN_BASELINES = {INCLUDE: '初始是否计入', '店铺名称': '初始店铺', '商品名称': '初始商品',
@@ -158,7 +161,7 @@ def screenshot_id(entry, index):
 
 
 def screenshot_headers(layout_version):
-    if layout_version >= LAYOUT_VERSION:
+    if layout_version >= REVIEW_LAYOUT:
         return SCREEN_HEADERS
     if layout_version >= MANUAL_LAYOUT:
         return tuple(header for header in SCREEN_HEADERS if header != REVIEW)
@@ -178,7 +181,7 @@ def invoice_id(entry):
 
 
 def invoice_headers(layout_version):
-    if layout_version >= LAYOUT_VERSION:
+    if layout_version >= REVIEW_LAYOUT:
         return INVOICE_HEADERS
     if layout_version >= MANUAL_LAYOUT:
         return tuple(header for header in INVOICE_HEADERS if header != REVIEW)
@@ -377,7 +380,7 @@ def detail_conditions(ws, kind, cols, boxes, width, end, fs):
     review = cols[REVIEW]
     ws.data_validation(1, review, end, review, {
         'validate': 'list', 'source': list(REVIEW_STATES), 'ignore_blank': False,
-        'error_title': '请选择人工审核情况', 'error_message': '请使用下拉列表中的五个选项。',
+        'error_title': '请选择人工审核情况', 'error_message': '请使用下拉列表中的六个选项。',
     })
 
 

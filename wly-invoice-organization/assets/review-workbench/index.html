@@ -15,13 +15,18 @@
 </head>
 <body>
   <header class="topbar">
-    <h1>发票识别核对</h1>
-    <span id="workbook-name" class="filename" title=""></span>
-    <span id="save-status" class="save-status" role="status"></span>
-    <span id="progress" class="progress"></span>
-    <button id="choose-directory" type="button">打开结果目录</button>
-    <button id="choose-workbook" type="button">选择 Excel</button>
-    <button id="choose-evidence" type="button">选择证据文件夹</button>
+    <div class="workbook-heading">
+      <h1>发票识别核对</h1>
+      <span id="workbook-name" class="filename" title=""></span>
+    </div>
+    <div class="toolbar">
+      <span id="save-status" class="save-status" role="status"></span>
+      <span id="progress" class="progress"></span>
+      <button id="choose-directory" type="button">打开结果目录</button>
+      <button id="choose-workbook" type="button">选择 Excel</button>
+      <button id="choose-evidence" type="button">选择证据文件夹</button>
+      <button id="export" class="primary" type="button" aria-describedby="progress" title="打开工作簿后可审核" disabled>导出审核完成版 Excel</button>
+    </div>
     <input id="workbook-input" type="file" accept=".xlsx" hidden>
     <input id="evidence-input" type="file" webkitdirectory multiple hidden>
   </header>
@@ -50,8 +55,9 @@
           <input id="search" type="search" aria-label="搜索记录" placeholder="搜索文件、店铺、商品或发票">
           <div id="filters" class="filters" aria-label="审核状态筛选">
             <button data-filter="all" type="button" aria-pressed="true">全部</button>
-            <button data-filter="pending" type="button" aria-pressed="false">待核对</button>
-            <button data-filter="confirmed" type="button" aria-pressed="false">已确认</button>
+            <button data-filter="pending" type="button" aria-pressed="false">待审核</button>
+            <button data-filter="passed" type="button" aria-pressed="false">已通过</button>
+            <button data-filter="rejected" type="button" aria-pressed="false">未通过</button>
           </div>
         </div>
         <div id="records" class="record-list"></div>
@@ -81,18 +87,17 @@
           <div class="editor-content">
             <p id="split-warning" class="warning" hidden>这是一条待人工拆分的占位记录。请按源文件核对可确定的字段。</p>
             <form id="fields" autocomplete="off"></form>
-            <p id="completion" class="completion" hidden></p>
           </div>
           <footer class="editor-footer">
-            <p id="action-message" role="status"></p>
+            <div class="editor-messages">
+              <p id="completion" class="completion" role="status" hidden></p>
+              <p id="action-message" role="status"></p>
+            </div>
             <div class="actions">
               <button id="reset" type="button">重置本条</button>
               <button id="skip" type="button">跳过</button>
+              <button id="reject" class="danger" type="button">审核不通过</button>
               <button id="confirm" class="primary" type="button">确认并下一条</button>
-              <div class="export-action">
-                <button id="export" type="button" aria-describedby="export-help" disabled>导出审核完成版 Excel</button>
-                <small id="export-help">全部确认后可导出</small>
-              </div>
             </div>
           </footer>
         </section>
@@ -100,6 +105,16 @@
     </div>
   </main>
 
+  <dialog id="reject-dialog" aria-labelledby="reject-title" aria-describedby="reject-description">
+    <form method="dialog">
+      <h2 id="reject-title">将本条标记为审核不通过？</h2>
+      <p id="reject-description">当前识别数据、人工修改和源文件链接会随记录保留。</p>
+      <div class="dialog-actions">
+        <button value="cancel" autofocus>取消</button>
+        <button value="reject" class="danger">确认不通过</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="reset-dialog" aria-labelledby="reset-title">
     <form method="dialog">
       <h2 id="reset-title">重置本条</h2>
