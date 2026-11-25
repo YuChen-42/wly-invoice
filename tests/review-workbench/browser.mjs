@@ -30,6 +30,8 @@ const textIs = (selector, text) => page.waitForFunction(([selector, text]) =>
 const saved = () => textIs("#save-status", "草稿已保存");
 const chooseFolder = () => page.locator("#evidence-input").setInputFiles(dirname(workbook));
 const state = () => page.locator("#record-state").textContent();
+const progress = (passed, rejected, pending) =>
+  textIs("#progress", `共 5 · 已通过 ${passed} · 未通过 ${rejected} · 待审核 ${pending}`);
 const confirm = async (next, status) => {
   const id = await page.locator("#record-id").textContent();
   await page.locator("#confirm").click();
@@ -41,6 +43,23 @@ const reset = async value => {
   await page.locator("#reset").click();
   await page.locator('#reset-dialog button[value="' + value + '"]').click();
 };
+const reject = async (value = "reject") => {
+  await page.locator("#reject").click();
+  const dialog = page.locator("#reject-dialog");
+  assert.equal(await dialog.locator(":focus").getAttribute("value"), "cancel");
+  await dialog.locator(`button[value="${value}"]`).click();
+};
+const abortNextConclusion = () => page.evaluate(() => {
+  const transaction = IDBDatabase.prototype.transaction;
+  IDBDatabase.prototype.transaction = function (...args) {
+    const active = transaction.apply(this, args);
+    if (Array.isArray(args[0]) && args[0].includes("confirmed") && args[1] === "readwrite") {
+      IDBDatabase.prototype.transaction = transaction;
+      queueMicrotask(() => active.abort());
+    }
+    return active;
+  };
+});
 const pickerId = async target => {
   await target.evaluate(() => {
     window.showDirectoryPicker = async ({ id }) => {
@@ -119,12 +138,50 @@ try {
       cell(doc, "H2").querySelector("v").textContent = "-6.899999999999999E-1";
     });
     const negativeTail = ReviewWorkbook.open(fflate.zipSync(negativeTailWorkbook));
+    const legacy = fflate.unzipSync(xlsx);
+    for (const [path, col] of [[sheet, "N"], ["xl/worksheets/sheet3.xml", "K"]]) {
+      edit(legacy, path, doc => {
+        const rule = doc.querySelector(`dataValidation[sqref^="${col}2"]`);
+        rule.querySelector("formula1").textContent = `"${Review.legacyStates.join(",")}"`;
+        rule.setAttribute("error", "请使用下拉列表中的五个选项。");
+      });
+    }
+    const legacyBytes = fflate.zipSync(legacy);
+    const legacyBook = ReviewWorkbook.open(legacyBytes);
+    let blockedPending;
+    try {
+      ReviewWorkbook.exportCopy(legacyBytes, legacyBook.records);
+    } catch (error) {
+      blockedPending = error.message;
+    }
+    for (const record of legacyBook.records) record.draft = Review.reject(record);
+    const legacyExport = ReviewWorkbook.open(ReviewWorkbook.exportCopy(legacyBytes, legacyBook.records));
+    const textMoney = fflate.unzipSync(xlsx);
+    edit(textMoney, sheet, doc => {
+      const paid = cell(doc, "H2");
+      paid.setAttribute("t", "str");
+      paid.querySelector("v").textContent = "0.1";
+    });
+    const textMoneyBytes = fflate.zipSync(textMoney);
+    const textMoneyBook = ReviewWorkbook.open(textMoneyBytes);
+    for (const record of textMoneyBook.records) {
+      const money = Review.fields[record.kind].at(-1);
+      if (!record.draft.values[money.id]) record.draft = Review.update(record, money, "", true);
+      record.draft = Review.confirm(record);
+    }
+    const textMoneyExport = ReviewWorkbook.open(ReviewWorkbook.exportCopy(textMoneyBytes, textMoneyBook.records));
     return {
       paths, rejected,
       remappedMerchant: remappedExport.records[0].draft.values.merchant,
       clearing: Review.confirm(clearing).status,
       invoiceTail: { initial: tail.original.total, visible: tail.draft.values.total, state: Review.confirm(tail).status },
       negativeTail: negativeTail.records[0].draft.values.paid,
+      blockedPending,
+      legacyUpgrade: legacyExport.details.map(detail => detail.legacyValidations.length),
+      legacyStatuses: legacyExport.records.map(record => record.draft.status),
+      confirmedAmountType: textMoneyExport.details[0].doc.querySelector('c[r="H2"]').getAttribute("t"),
+      newDropdowns: base.details.map(sheet => [...sheet.doc.querySelectorAll("dataValidation formula1")]
+        .find(node => node.textContent.includes("未审核")).textContent),
       tooPrecise: rejection(doc => {
         cell(doc, "H2").querySelector("v").textContent = "0.071";
       }),
@@ -156,12 +213,18 @@ try {
   assert.equal(results.clearing, "核对完成（存在无法确定项）");
   assert.deepEqual(results.invoiceTail, { initial: "0.07", visible: "0.07", state: "核对无误" });
   assert.equal(results.negativeTail, "-0.69");
+  assert.match(results.blockedPending, /全部记录均需完成审核/);
+  assert.deepEqual(results.legacyUpgrade, [0, 0]);
+  assert.deepEqual(results.legacyStatuses, Array(5).fill("审核不通过"));
+  assert.equal(results.confirmedAmountType, null);
+  const sixOptions = '"未审核,核对无误,修改后确认,核对完成（存在无法确定项）,修改后确认（存在无法确定项）,审核不通过"';
+  assert.deepEqual(results.newDropdowns, [sixOptions, sixOptions]);
   assert.match(results.tooPrecise, /有效的 Excel 数值金额/);
   assert.match(results.invalidLarge, /有效的 Excel 数值金额/);
   assert.equal(results.acceptsManualTail, false);
   assert.deepEqual(results.absolute, ["证据文件", "中文 #.pdf"]);
   for (const key of ["old", "badStatus"]) assert.match(results[key], /人工审核情况/);
-  for (const key of ["noValidation", "badValidation", "noCoverage"]) assert.match(results[key], /五选项下拉框/);
+  for (const key of ["noValidation", "badValidation", "noCoverage"]) assert.match(results[key], /有效的下拉框/);
   assert.match(results.duplicated, /重复记录编号/);
   assert.match(results.missingId, /缺少记录编号/);
   assert.equal(results.number, "00002");
@@ -172,7 +235,20 @@ try {
   await textIs("#record-id", "IMG-001-01");
   assert.ok(await page.locator("#export").isVisible());
   assert.ok(await page.locator("#export").isDisabled());
-  assert.equal(await page.locator("#export-help").textContent(), "还有 4 条待确认");
+  assert.equal(await page.locator("#export").getAttribute("title"), "还有 5 条待审核");
+  await progress(0, 0, 5);
+  assert.deepEqual(await page.locator(".toolbar > button").evaluateAll(buttons => buttons.map(button => button.id)),
+    ["choose-directory", "choose-workbook", "choose-evidence", "export"]);
+  assert.deepEqual(await page.locator(".actions > button").evaluateAll(buttons => buttons.map(button => button.id)),
+    ["reset", "skip", "reject", "confirm"]);
+  const size = (selector, property) => page.locator(selector).first().evaluate((node, property) =>
+    parseInt(getComputedStyle(node)[property], 10), property);
+  for (const [selector, property, expected] of [
+    [".group-toggle", "height", 40], [".record-detail", "fontSize", 14], [".editor h2", "fontSize", 16],
+    [".field-label", "fontSize", 15], ["#field-paid", "fontSize", 16], [".original", "fontSize", 13],
+    ["#skip", "height", 38], ["#reject", "height", 38], ["#confirm", "height", 42], ["#export", "height", 42],
+    [".editor-content", "paddingLeft", 18],
+  ]) assert.equal(await size(selector, property), expected, selector);
   await page.locator("#preview-media img").waitFor();
   const otherTab = await context.newPage();
   await otherTab.goto(app);
@@ -189,9 +265,11 @@ try {
   assert.notEqual(await pickerId(otherResult), initialPickerId);
   await otherResult.close();
   assert.equal(await page.locator(".sidebar").evaluate(node => node.offsetWidth), 280);
-  assert.equal(await page.locator(".editor").evaluate(node => node.offsetHeight), 300);
-  await page.setViewportSize({ width: 1280, height: 475 });
-  assert.equal(await page.locator(".editor").evaluate(node => node.offsetHeight), 300);
+  assert.equal(await page.locator(".editor").evaluate(node => node.offsetHeight), 320);
+  await page.setViewportSize({ width: 960, height: 475 });
+  assert.equal(await page.locator(".editor").evaluate(node => node.offsetHeight), 320);
+  const narrowExport = await page.locator("#export").boundingBox();
+  assert.ok(narrowExport.x + narrowExport.width <= 960);
   assert.ok(await page.locator("main").evaluate(node => node.scrollHeight > node.clientHeight));
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -236,17 +314,7 @@ try {
   await textIs("#action-message", "已撤销");
   assert.equal(await field("merchant").inputValue(), "示例店铺");
   await field("paid").fill("0.10");
-  await page.evaluate(() => {
-    const transaction = IDBDatabase.prototype.transaction;
-    IDBDatabase.prototype.transaction = function (...args) {
-      const active = transaction.apply(this, args);
-      if (Array.isArray(args[0]) && args[0].includes("confirmed") && args[1] === "readwrite") {
-        IDBDatabase.prototype.transaction = transaction;
-        queueMicrotask(() => active.abort());
-      }
-      return active;
-    };
-  });
+  await abortNextConclusion();
   await page.locator("#confirm").click();
   await textIs("#action-message", "本地保存已中止");
   assert.equal(await state(), "未审核");
@@ -274,7 +342,7 @@ try {
   await textIs("#page-number", "2 / 2");
   await page.locator("#previous-page").click();
   await textIs("#page-number", "1 / 2");
-  assert.equal(await page.locator(".editor").evaluate(node => node.offsetHeight), 300);
+  assert.equal(await page.locator(".editor").evaluate(node => node.offsetHeight), 320);
   assert.equal(await field("number").inputValue(), "00002");
   await go("IMG-001-02");
   assert.equal(await state(), "未审核");
@@ -301,16 +369,50 @@ try {
   await field("items").fill("清单甲\n清单乙 _x0041_");
   await flags().last().check();
   await confirm("INV-003", "修改后确认（存在无法确定项）");
+  await page.locator("#search").fill("00004");
+  await go("INV-004");
+  await page.locator("#search").clear();
+  await field("number").fill("000009");
+  await field("total").fill("=1+2");
+  await flags().nth(1).check();
+  await saved();
+  await reject("cancel");
+  await page.locator("#reject-dialog").waitFor({ state: "hidden" });
+  assert.equal(await state(), "未审核");
+  assert.equal(await field("total").inputValue(), "=1+2");
+  await abortNextConclusion();
+  await reject();
+  await textIs("#action-message", "本地保存已中止");
+  assert.equal(await state(), "未审核");
+  assert.equal(await field("number").inputValue(), "000009");
+  await page.locator('[data-filter="pending"]').click();
+  await reject();
+  await textIs("#record-id", "INV-003");
+  await textIs("#save-status", "不通过结论已保存");
+  await progress(3, 1, 1);
+  assert.equal(await record("INV-004").count(), 0);
   await page.locator("#preview-media canvas").waitFor();
   assert.equal(await page.locator("#pages").isVisible(), false);
   await field("items").fill("更新的项目\n第二行");
+  await page.locator('[data-filter="all"]').click();
   await confirm("INV-003", "修改后确认");
+  await progress(4, 1, 0);
   assert.ok(await page.locator("#export").isVisible());
   assert.ok(await page.locator("#export").isEnabled());
-  assert.equal(await page.locator("#export-help").isVisible(), false);
+  assert.ok(await page.locator("#completion").isVisible());
   await page.locator('[data-filter="pending"]').click();
   assert.equal(await page.locator(".record").count(), 0);
-  await page.locator('[data-filter="confirmed"]').click();
+  await page.locator('[data-filter="rejected"]').click();
+  assert.equal(await page.locator(".record").count(), 1);
+  assert.equal(await record("INV-004").locator(".badge").getAttribute("data-category"), "rejected");
+  assert.equal(await page.locator(".group-count").last().textContent(), "1/1");
+  await go("INV-004");
+  await page.locator("#skip").click();
+  await textIs("#action-message", "没有其他待审核");
+  assert.equal(await state(), "审核不通过");
+  await page.locator('[data-filter="passed"]').click();
+  await page.locator("#search").fill("000009");
+  assert.equal(await page.locator(".record").count(), 0);
   await page.locator("#search").fill("000007");
   assert.equal(await page.locator(".record").count(), 1);
   await go("INV-002");
@@ -324,19 +426,56 @@ try {
   await textIs("#record-state", "未审核");
   assert.ok(await page.locator("#export").isVisible());
   assert.ok(await page.locator("#export").isDisabled());
-  assert.equal(await page.locator("#export-help").textContent(), "还有 1 条待确认");
+  assert.equal(await page.locator("#export").getAttribute("title"), "还有 1 条待审核");
   assert.equal(await field("number").inputValue(), "00002");
   assert.equal(await field("total").inputValue(), "125.3");
   assert.equal(await flags().last().isChecked(), false);
   await page.locator("#skip").click();
-  await textIs("#action-message", "没有其他待核对");
+  await textIs("#action-message", "没有其他待审核");
   await reset("undo");
   await textIs("#record-state", "修改后确认（存在无法确定项）");
   assert.ok(await page.locator("#export").isEnabled());
   assert.equal(await field("number").inputValue(), "000007");
   assert.equal(await field("total").inputValue(), "");
   assert.ok(await flags().last().isChecked());
-  console.log("通过：两类审核、五种状态、跳过、重置、重新编辑、快照隔离和刷新恢复");
+
+  await go("INV-004");
+  assert.equal(await state(), "审核不通过");
+  assert.equal(await field("number").inputValue(), "000009");
+  assert.equal(await field("total").inputValue(), "=1+2");
+  assert.ok(await flags().nth(1).isChecked());
+  await field("number").fill("不通过后的临时草稿");
+  await saved();
+  assert.equal(await state(), "未审核");
+  await progress(4, 0, 1);
+  assert.ok(await page.locator("#export").isDisabled());
+  await page.reload();
+  await textIs("#record-id", "INV-004");
+  await progress(4, 0, 1);
+  assert.equal(await state(), "未审核");
+  assert.equal(await field("number").inputValue(), "不通过后的临时草稿");
+  assert.match(await page.locator(".original").first().textContent(), /AI 原始值：00004/);
+  await reset("original");
+  await page.locator('#original-dialog button[value="restore"]').click();
+  await textIs("#action-message", "已恢复 AI 原始识别值");
+  assert.equal(await field("number").inputValue(), "00004");
+  assert.equal(await field("total").inputValue(), "0.07");
+  assert.equal(await flags().nth(1).isChecked(), false);
+  await reset("undo");
+  await textIs("#record-state", "审核不通过");
+  assert.equal(await field("number").inputValue(), "000009");
+  assert.equal(await field("total").inputValue(), "=1+2");
+  assert.ok(await flags().nth(1).isChecked());
+  await field("number").fill("临时变更");
+  await field("number").fill("000009");
+  await saved();
+  assert.ok(await page.locator("#export").isDisabled());
+  await reject();
+  await textIs("#save-status", "不通过结论已保存");
+  await progress(4, 1, 0);
+  await page.waitForFunction(() => !document.getElementById("export").disabled);
+  assert.equal(await state(), "审核不通过");
+  console.log("通过：六种状态、通过与不通过、筛选、跳过、重置、事务中止及刷新恢复");
 
   const downloadPromise = page.waitForEvent("download");
   await page.locator("#export").click();
@@ -356,6 +495,11 @@ try {
       meta: result.meta.state,
       current: result.records[2].draft,
       ai: result.records[2].original,
+      statuses: result.records.map(record => record.draft.status),
+      rejected: result.records[4],
+      identities: result.records.map(({ key, target }) => [key, target]),
+      baseIdentities: base.records.map(({ key, target }) => [key, target]),
+      rejectedAmount: result.details[1].doc.querySelector('c[r="E4"]').getAttribute("t"),
     };
   }, [[...source], [...resultBytes]]);
   assert.deepEqual(parts.differing, [
@@ -366,10 +510,26 @@ try {
   assert.equal(parts.ai.number, "00002");
   assert.equal(parts.current.values.items, "清单甲\n清单乙 _x0041_");
   assert.deepEqual(parts.current.unknown, ["total"]);
+  assert.deepEqual(parts.statuses, [
+    "核对无误", "核对完成（存在无法确定项）", "修改后确认（存在无法确定项）", "修改后确认", "审核不通过",
+  ]);
+  assert.deepEqual(parts.identities, parts.baseIdentities);
+  assert.deepEqual(parts.rejected.draft.values, { number: "000009", items: "", total: "=1+2" });
+  assert.deepEqual(parts.rejected.draft.unknown, ["items"]);
+  assert.equal(parts.rejected.original.number, "00004");
+  assert.equal(parts.rejectedAmount, "inlineStr");
 
   await page.locator("#workbook-input").setInputFiles(exported);
   await textIs("#workbook-name", "审核完成");
-  await textIs("#progress", "4 / 4");
+  await progress(4, 1, 0);
+  await page.locator("#search").fill("000009");
+  await go("INV-004");
+  assert.equal(await state(), "审核不通过");
+  assert.ok(await flags().nth(1).isChecked());
+  await field("total").fill("7");
+  await reset("undo");
+  await textIs("#record-state", "审核不通过");
+  assert.equal(await field("total").inputValue(), "=1+2");
   await page.locator("#search").fill("000007");
   await go("INV-002");
   assert.equal(await field("number").inputValue(), "000007");
@@ -388,10 +548,10 @@ try {
   await writeFile(other, new Uint8Array(altered));
   await page.locator("#workbook-input").setInputFiles(other);
   await page.locator('#changed-dialog button[value="start"]').click();
-  await textIs("#progress", "0 / 4");
+  await progress(0, 0, 5);
   assert.equal(await field("merchant").inputValue(), "示例店铺");
   await page.locator("#workbook-input").setInputFiles(workbook);
-  await textIs("#progress", "4 / 4");
+  await progress(4, 1, 0);
   const missingBytes = await page.evaluate(bytes => {
     const archive = fflate.unzipSync(new Uint8Array(bytes));
     const file = "xl/worksheets/_rels/sheet3.xml.rels";

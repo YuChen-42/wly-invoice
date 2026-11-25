@@ -1,6 +1,7 @@
 "use strict";
 
 globalThis.ReviewStorage = (() => {
+  // V1.2 adds a status value to the existing snapshot format. V1.1 datasets keep the same keys and schema.
   const SCHEMA = 1;
   const records = ["original", "confirmed", "draft"];
   const all = ["settings", "datasets", ...records];
@@ -91,8 +92,13 @@ globalThis.ReviewStorage = (() => {
         if (!original || Review.fields[record.kind].some(field => original[field.id] !== record.original[field.id])) {
           throw new Error(`本地记录 ${record.id} 的 AI 原始快照与工作簿不一致。`);
         }
-        const freeze = value => Review.snapshot(value.values, value.unknown, value.status);
-        if (confirmed) record.lastConfirmed = freeze(confirmed);
+        const freeze = (value, requireConclusion = false) => {
+          if (!Review.states.includes(value.status) || (requireConclusion && value.status === Review.pending)) {
+            throw new Error(`本地记录 ${record.id} 的审核快照状态无效。`);
+          }
+          return Review.snapshot(value.values, value.unknown, value.status);
+        };
+        if (confirmed) record.lastConfirmed = freeze(confirmed, true);
         if (draft) record.draft = freeze(draft);
       });
       return dataset.selected;

@@ -24,9 +24,17 @@ try {
     Check ($metadata.Name -eq '_HTML_Review' -and $metadata.Visible -eq 0) 'Review metadata is not hidden'
     Check ($metadata.Range('B1').Value2 -eq '1' -and $metadata.Range('C4').Value2 -eq 'total') 'Invalid review metadata'
     Check ($orders.ListObjects.Count -eq 1 -and $invoices.ListObjects.Count -eq 1) 'Detail tables missing'
-    Check ($orders.Range('N2').Value2 -ne $orders.Range('N3').Value2) 'Review statuses were not restored'
-    $review = $invoices.Range('K2').Validation
-    Check ($review.Type -eq 3 -and ($review.Formula1 -split ',').Count -eq 5) 'Review dropdown missing'
+    $options = '未审核,核对无误,修改后确认,核对完成（存在无法确定项）,修改后确认（存在无法确定项）,审核不通过'
+    foreach ($review in @($orders.Range('N2').Validation, $invoices.Range('K2').Validation)) {
+        Check ($review.Type -eq 3 -and $review.Formula1 -ceq $options) 'Six-option review dropdown missing'
+    }
+    $states = @($orders.Range('N2').Value2, $orders.Range('N3').Value2, $invoices.Range('K2').Value2,
+                $invoices.Range('K3').Value2, $invoices.Range('K4').Value2)
+    $expectedStates = '核对无误,核对完成（存在无法确定项）,修改后确认（存在无法确定项）,修改后确认,审核不通过'
+    Check (($states -join ',') -ceq $expectedStates) 'Review conclusions were not restored'
+    $retained = ($invoices.Range('C4').Value2 -ceq '000009' -and $invoices.Range('E4').Value2 -ceq '=1+2' -and
+                 !$invoices.Range('E4').HasFormula -and $invoices.Range('J4').Hyperlinks.Count -eq 1)
+    Check $retained 'Rejected record values or evidence link were lost'
     Check ($orders.Range('J2').Validation.Type -eq 3) 'Substitution dropdown missing'
     Check ($orders.Range('M2').Hyperlinks.Item(1).Address -eq $orders.Range('M3').Hyperlinks.Item(1).Address) 'Same-source hyperlink diverged'
     Check ($invoices.Range('J3').Hyperlinks.Item(1).Address -match 'SRC-003') 'Nested invoice link missing'

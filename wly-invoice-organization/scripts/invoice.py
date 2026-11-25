@@ -427,13 +427,13 @@ def duplicate_groups(files):
 
 
 def report(result):
-    from workbook import LAYOUT_VERSION, file_counts
+    from workbook import REVIEW_LAYOUT, file_counts
 
     files, groups = result['files'], result['groups']
     workbook = Path(result['output']) / WORKBOOK
     workbench = workbook.parent / REVIEW_WORKBENCH / 'index.html'
     review = {}
-    if (result['phase'] == 'final' and result.get('layout_version', 1) >= LAYOUT_VERSION
+    if (result['phase'] == 'final' and result.get('layout_version', 1) >= REVIEW_LAYOUT
             and workbench.is_file()):
         review = {'review_workbench': workbench.as_uri()}
     return {
@@ -753,10 +753,11 @@ def previous_evidence_rows(path, doc, rows, cols, rels, kind, entries):
     return matches
 
 
-def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
+def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, layout_version):
     from workbook import (
         EDITABLE, INCLUDE, INVOICE_BASELINE, INVOICE_CHECKBOX, INVOICE_SOURCE, INVOICE_VISIBLE, REPEAT,
-        REVIEW, REVIEW_STATES, ROW_KEY, SCREEN_ORDER_NAMES, SCREEN_VISIBLE, STATES, checkbox_fields, checkbox_value_column,
+        REVIEW, REVIEW_STATES, REVIEW_STATES_V1_1, REVIEW_V1_2_LAYOUT, ROW_KEY, SCREEN_ORDER_NAMES, SCREEN_VISIBLE,
+        STATES, checkbox_fields, checkbox_value_column,
         detail_data, detail_formulas, screenshot_order_names, source_key,
     )
     from xlsxwriter.utility import xl_cell_to_rowcol, xl_col_to_name
@@ -796,6 +797,7 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
     if kind in PARSE_KINDS and not doc.findall(f'{MAIN_NS}conditionalFormatting/{MAIN_NS}cfRule'):
         raise ValueError(f'{kind} 缺少条件格式规则')
     validations = doc.findall(f'{MAIN_NS}dataValidations/{MAIN_NS}dataValidation')
+    review_states = REVIEW_STATES if layout_version >= REVIEW_V1_2_LAYOUT else REVIEW_STATES_V1_1
     if REVIEW in columns:
         col = columns[REVIEW]
         last_row = max(2, len(expected) + 1)
@@ -807,9 +809,9 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
                            and (item.get('sqref') or '').split(':')[0] == col + '2'
                            and item.get('sqref', '').split(':')[-1].startswith(col)
                            and xl_cell_to_rowcol(item.attrib['sqref'].split(':')[-1])[0] >= last_row - 1
-                           and item.findtext(f'{MAIN_NS}formula1') == '"' + ','.join(REVIEW_STATES) + '"'
+                           and item.findtext(f'{MAIN_NS}formula1') == '"' + ','.join(review_states) + '"'
                            for item in validations)):
-            raise ValueError(f'{kind} 的人工审核情况未纳入表格或缺少正确的五选项下拉框')
+            raise ValueError(f'{kind} 的人工审核情况未纳入表格或缺少正确的 {len(review_states)} 项下拉框')
     if kind == 'screenshot':
         substitution_cell = columns['替票状态'] + '2'
         if not any(item.get('type') == 'list'
@@ -847,7 +849,7 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
     link_col = columns['源文件']
     for record_id, (entry, order, position, key) in expected.items():
         index, row = data_rows[record_id]
-        if REVIEW in columns and row.get(columns[REVIEW]) not in REVIEW_STATES:
+        if REVIEW in columns and row.get(columns[REVIEW]) not in review_states:
             raise ValueError(f'{record_id} 的人工审核情况缺失或无效')
         conflict = bool(groups.get(entry.get('group'), {}).get('conflict_reasons'))
         address = link_col + index
@@ -1011,7 +1013,7 @@ def verify_workbook(workbook, evidence_root, result):
                             raise ValueError(f'总览统计与文件结果不符: {label}')
             else:
                 kind, headers = details[index - 1]
-                verify_detail(archive_file, sheet, doc, rows, headers, kind, groups, expected[kind])
+                verify_detail(archive_file, sheet, doc, rows, headers, kind, groups, expected[kind], layout_version)
 
 
 def bundle_review_workbench(output):
@@ -1058,12 +1060,12 @@ def preview(args):
 
 
 def finish(args):
-    from workbook import LAYOUT_VERSION
+    from workbook import REVIEW_LAYOUT
 
     target = args.run / 'result.json'
     result = read_json(target)
     verify_result(args.run, result)
-    if result.get('layout_version', 1) >= LAYOUT_VERSION:
+    if result.get('layout_version', 1) >= REVIEW_LAYOUT:
         bundle_review_workbench(Path(result['output']))
     if result['phase'] != 'final':
         result['phase'] = 'final'

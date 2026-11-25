@@ -2,7 +2,7 @@
 
 (() => {
   const $ = id => document.getElementById(id);
-  const { states, pending, fields } = Review;
+  const { passed, pending, fields, category } = Review;
   const { defaultName } = ReviewFiles;
   const directorySupported = typeof window.showDirectoryPicker === "function";
   const hint = bundledWorkbookPath() || new URLSearchParams(location.hash.slice(1)).get("workbook");
@@ -68,7 +68,7 @@
   function setBusy(value) {
     busy = value;
     for (const id of ["choose-directory", "choose-workbook", "choose-evidence", "welcome-open",
-      "reset", "skip", "confirm"]) $(id).disabled = value;
+      "reset", "skip", "reject", "confirm"]) $(id).disabled = value;
     $("export").disabled = value || !reviewComplete;
     $("fields").inert = value;
     $("records").inert = value;
@@ -104,7 +104,7 @@
 
   function badge(node, status) {
     node.textContent = status;
-    node.dataset.confirmed = status !== pending;
+    node.dataset.category = category(status);
   }
 
   function renderList() {
@@ -115,8 +115,7 @@
     const fragment = document.createDocumentFragment();
     for (const group of data.groups) {
       const matches = group.records.filter(record => {
-        if (filter === "pending" && record.draft.status !== pending) return false;
-        if (filter === "confirmed" && record.draft.status === pending) return false;
+        if (filter !== "all" && filter !== category(record.draft.status)) return false;
         const { merchant, products, number, items } = record.draft.values;
         return !query || [group.name, merchant, products, number, items]
           .some(text => text?.toLocaleLowerCase().includes(query));
@@ -134,9 +133,11 @@
       icon.title = group.pdf ? "PDF" : "图片";
       icon.setAttribute("aria-label", icon.title);
       const count = group.records.length;
-      const confirmed = group.records.filter(record => record.draft.status !== pending).length;
+      const reviewed = group.records.filter(record => record.draft.status !== pending).length;
+      const summary = element("span", "group-count", `${reviewed}/${count}`);
+      summary.setAttribute("aria-label", `已审核 ${reviewed} 条，共 ${count} 条`);
       toggle.append(arrow, icon, element("span", "filename", group.name),
-        element("span", "group-count", `${count} 条`), element("span", "group-count", `${confirmed}/${count}`));
+        element("span", "group-count", `${count} 条`), summary);
       toggle.addEventListener("click", () => {
         if (query) {
           // Search expands matches by default. Let the user collapse a matching group for this search.
@@ -182,18 +183,16 @@
 
   function renderProgress() {
     const { order } = data;
-    const totals = states.map(status => order.filter(record => record.draft.status === status).length);
-    const count = order.length - totals[0];
-    $("progress").textContent = `已确认 ${count} / ${order.length}`;
-    reviewComplete = order.length > 0 && !totals[0];
+    const totals = { pending: 0, passed: 0, rejected: 0 };
+    for (const record of order) totals[category(record.draft.status)]++;
+    $("progress").textContent =
+      `共 ${order.length} · 已通过 ${totals.passed} · 未通过 ${totals.rejected} · 待审核 ${totals.pending}`;
+    reviewComplete = order.length > 0 && totals.pending === 0;
     $("completion").hidden = !reviewComplete;
     $("export").disabled = busy || !reviewComplete;
-    $("export").classList.toggle("primary", reviewComplete);
-    $("export-help").hidden = reviewComplete;
-    $("export-help").textContent = order.length ? `还有 ${totals[0]} 条待确认` : "没有可审核的记录";
-    $("confirm").classList.toggle("primary", !reviewComplete);
-    $("completion").textContent =
-      `已完成 ${count} / ${order.length} · 核对无误 ${totals[1]} · 修改后确认 ${totals[2] + totals[4]} · 含无法确定项 ${totals[3] + totals[4]}`;
+    $("export").title = totals.pending ? `还有 ${totals.pending} 条待审核`
+      : order.length ? "导出全部记录及审核结论" : "没有可审核的记录";
+    $("completion").textContent = "审核已完成。可从顶部工具栏导出 Excel。";
   }
 
   function track(promise, key) {
@@ -238,7 +237,7 @@
     $("record-state").hidden = !record;
     $("split-warning").hidden = !record?.split;
     $("reset").hidden = $("skip").hidden = !record;
-    $("confirm").hidden = !record;
+    $("reject").hidden = $("confirm").hidden = !record;
     if (!record) return;
     badge($("record-state"), record.draft.status);
     for (const field of fields[record.kind]) {
@@ -341,8 +340,8 @@
     $("workbook-name").textContent = file.name;
     $("workbook-name").title = file.name;
     notice("save-status", known ? "已恢复本地草稿" : "工作簿已加载");
-    const incompleteMetadata = order.filter(({ draft }) => draft.status !== pending
-      && Boolean(draft.unknown.length) !== [states[3], states[4]].includes(draft.status));
+    const incompleteMetadata = order.filter(({ draft }) => category(draft.status) === "passed"
+      && Boolean(draft.unknown.length) !== passed.slice(2).includes(draft.status));
     notice("action-message", incompleteMetadata.length
       ? `${incompleteMetadata.length} 条记录的审核状态与字段级无法确定标记不一致，请核对后重新确认。`
       : order.length ? "" : "工作簿没有可审核的明细记录。", Boolean(incompleteMetadata.length));
@@ -461,26 +460,32 @@
 
   $("skip").addEventListener("click", () => {
     const next = Review.next(data.order, selected);
-    notice("action-message", next ? "" : "没有其他待核对的记录。");
+    notice("action-message", next ? "" : "没有其他待审核的记录。");
     if (next) select(next);
   });
 
-  $("confirm").addEventListener("click", () => {
-    void doLoad(async () => {
-      const record = data.byKey.get(selected);
-      const confirmed = Review.confirm(record);
-      const next = Review.next(data.order, selected);
-      await storage.saveConfirmed(data.fingerprint, record.key, confirmed, next || selected);
-      record.lastConfirmed = Review.snapshot(confirmed.values, confirmed.unknown, confirmed.status);
-      record.draft = confirmed;
-      failedDrafts.delete(record.key);
-      failedDrafts.delete("selection");
-      notice("save-status", failedDrafts.size ? "有草稿保存失败" : "确认已保存", Boolean(failedDrafts.size));
-      notice("action-message", next || data.order.every(item => item.draft.status !== pending)
-        ? "" : "没有其他待核对的记录。");
-      select(next || selected, false);
-    });
-  });
+  async function submitReview(record, conclusion, message) {
+    const next = Review.next(data.order, selected) || selected;
+    await storage.saveConfirmed(data.fingerprint, record.key, conclusion, next);
+    record.lastConfirmed = Review.snapshot(conclusion.values, conclusion.unknown, conclusion.status);
+    record.draft = conclusion;
+    failedDrafts.delete(record.key);
+    failedDrafts.delete("selection");
+    notice("save-status", failedDrafts.size ? "有草稿保存失败" : message, Boolean(failedDrafts.size));
+    notice("action-message", "");
+    select(next, false);
+  }
+
+  $("confirm").addEventListener("click", () => void doLoad(async () => {
+    const record = data.byKey.get(selected);
+    await submitReview(record, Review.confirm(record), "确认已保存");
+  }));
+
+  $("reject").addEventListener("click", () => void doLoad(async () => {
+    if (await choose($("reject-dialog")) !== "reject") return;
+    const record = data.byKey.get(selected);
+    await submitReview(record, Review.reject(record), "不通过结论已保存");
+  }));
 
   $("reset").addEventListener("click", () => {
     void doLoad(async () => {

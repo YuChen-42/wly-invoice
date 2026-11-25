@@ -1,10 +1,12 @@
 "use strict";
 
 globalThis.Review = (() => {
-  const states = Object.freeze([
-    "未审核", "核对无误", "修改后确认", "核对完成（存在无法确定项）", "修改后确认（存在无法确定项）",
-  ]);
-  const pending = states[0];
+  const pending = "未审核";
+  const rejected = "审核不通过";
+  const passed = Object.freeze(["核对无误", "修改后确认", "核对完成（存在无法确定项）", "修改后确认（存在无法确定项）"]);
+  const legacyStates = Object.freeze([pending, ...passed]);
+  const states = Object.freeze([...legacyStates, rejected]);
+  const category = status => status === pending ? "pending" : status === rejected ? "rejected" : "passed";
   const statusHeader = "人工审核情况";
   const fields = {
     screenshot: [
@@ -98,8 +100,19 @@ globalThis.Review = (() => {
       checked[field.id] = field.money ? decimal(value) : value;
       edited ||= changed(record, field);
     }
-    const status = states[unknown.length ? (edited ? 4 : 3) : (edited ? 2 : 1)];
+    const status = passed[(unknown.length ? 2 : 0) + Number(edited)];
     return snapshot(checked, unknown, status);
+  }
+
+  function reject(record) {
+    const { values, unknown } = record.draft;
+    const checked = { ...values };
+    for (const field of fields[record.kind]) {
+      const value = values[field.id];
+      if (value.length > 32767) throw new Error(`「${field.header}」超过 Excel 的单元格字符上限。`);
+      if (field.money && validMoney(value)) checked[field.id] = decimal(value);
+    }
+    return snapshot(checked, unknown, rejected);
   }
 
   function reset(record, toOriginal) {
@@ -119,7 +132,7 @@ globalThis.Review = (() => {
   }
 
   return {
-    states, pending, statusHeader, fields, decimal, validMoney, textValue, snapshot,
-    recordInfo, update, changed, confirm, reset, next,
+    states, legacyStates, pending, rejected, passed, category, statusHeader, fields, decimal, validMoney, textValue,
+    snapshot, recordInfo, update, changed, confirm, reject, reset, next,
   };
 })();

@@ -33,6 +33,7 @@ def main(root):
     (source / '00 订单截图.png').write_bytes(png())
     (source / '01 多页').mkdir()
     (source / '02 单页').mkdir()
+    (source / '03 待审核发票').mkdir()
     sample = SKILL / 'assets/invoice-templates/electronic-ordinary-invoice/sample-redacted.pdf'
     name = '中文 发票 #%&.pdf'
     writer = PdfWriter()
@@ -41,7 +42,8 @@ def main(root):
     writer.add_page(page)
     writer.write(source / '01 多页' / name)
     (source / '02 单页' / name).write_bytes(sample.read_bytes())
-    (source / '03 待分类.png').write_bytes(png())
+    (source / '03 待审核发票' / '不通过回归.pdf').write_bytes(sample.read_bytes())
+    (source / '04 待分类.png').write_bytes(png())
 
     run = root / 'run'
     manifest = scan(Namespace(input=source, run=run, output_parent=root / 'output'))
@@ -59,7 +61,7 @@ def main(root):
         elif path.endswith('.pdf'):
             classifications[ident] = {'kind': 'invoice'}
             is_first = path.startswith('01')
-            parsed[ident] = {'number': '00002' if is_first else '00003',
+            parsed[ident] = {'number': f'{int(path[:2]) + 1:05d}',
                              'items': ['文具', '办公耗材'], 'amount': '125.30' if is_first else '0.07'}
         else:
             classifications[ident] = {'kind': 'unclassified', 'reason': '测试待分类图片'}

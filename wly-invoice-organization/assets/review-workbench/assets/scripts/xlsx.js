@@ -12,7 +12,7 @@ globalThis.ReviewWorkbook = (() => {
   const META_HEADERS = ["工作表类型", "记录编号", "无法确定字段"];
   const names = ["统计总览", "截图订单明细", "标准发票明细", "待分类文件"];
   const kinds = ["screenshot", "invoice"];
-  const { statusHeader, states, fields } = Review;
+  const { statusHeader, states, legacyStates, pending, rejected, fields } = Review;
 
   const elements = (node, name, ns = M) => node.getElementsByTagNameNS(ns, name);
   const children = (node, name, ns = M) => [...(node?.children || [])]
@@ -105,11 +105,11 @@ globalThis.ReviewWorkbook = (() => {
       ? candidate : null;
   }
 
-  function cellValue(cell, strings, label, money = false) {
+  function cellValue(cell, strings, label, money = false, allowUnconfirmedText = false) {
     check(!cell || !child(cell, "f"), `「${label}」应为直接填入的值。`);
     const { type, value } = readCell(cell, strings);
     if (!value) return "";
-    if (money) {
+    if (money && (!allowUnconfirmedText || type === "n")) {
       const normalized = type === "n" ? excelMoney(value) : null;
       check(normalized !== null, `「${label}」应为有效的 Excel 数值金额。`);
       return normalized;
@@ -155,12 +155,18 @@ globalThis.ReviewWorkbook = (() => {
         && elements(table, "tableColumn")[column - limits[0]]?.getAttribute("name") === statusHeader;
     });
     check(!hidden && inTable, `「${name}」的人工审核情况必须位于可见表格及其筛选范围内。`);
-    const validations = [...elements(doc, "dataValidation")].flatMap(node => {
+    const legacy = [];
+    const validations = [...elements(doc, "dataValidation")].flatMap((node, index) => {
       const literal = /^"([^"]*)"$/.exec(child(node, "formula1")?.textContent ?? "");
       const options = literal?.[1].split(",");
-      const valid = node.getAttribute("type") === "list" && node.getAttribute("showDropDown") !== "1"
-        && options?.length === states.length && states.every(state => options.includes(state));
-      return (node.getAttribute("sqref") || "").split(/\s+/).map(range)
+      const refs = (node.getAttribute("sqref") || "").trim().split(/\s+/).map(range);
+      const matches = choices => options?.length === choices.length && choices.every(state => options.includes(state));
+      const supported = node.getAttribute("type") === "list" && node.getAttribute("showDropDown") !== "1";
+      // The legacy rule can be upgraded in place only if it applies exclusively to the review column.
+      const old = supported && matches(legacyStates) && refs.every(ref => ref && ref[0] === column && ref[2] === column);
+      if (old) legacy.push({ node, index });
+      const valid = old || (supported && matches(states));
+      return refs
         .filter(limits => limits && limits[0] <= column && column <= limits[2])
         .map(limits => ({ first: limits[1], last: limits[3], valid }));
     });
@@ -169,7 +175,8 @@ globalThis.ReviewWorkbook = (() => {
     check(reviewRows.every(row => {
       const covering = validations.filter(rule => rule.first <= row && rule.last >= row);
       return covering.length > 0 && covering.every(rule => rule.valid);
-    }), `「${name}」的人工审核情况缺少正确的五选项下拉框。`);
+    }), `「${name}」的人工审核情况缺少有效的下拉框（六项，或 V1.1 的五项）。`);
+    return legacy;
   }
 
   function readDetail(book, info, kind) {
@@ -220,7 +227,8 @@ globalThis.ReviewWorkbook = (() => {
       const original = {}, values = {};
       for (const field of fields[kind]) {
         original[field.id] = value(field.baseline, field.money);
-        values[field.id] = value(field.header, field.money);
+        values[field.id] = cellValue(get(field.header), strings, field.header, field.money,
+          status === pending || status === rejected);
       }
       const source = kind === "screenshot" ? value("来源文件编号") : id;
       check(source, `「${name}」的 ${id} 缺少来源文件编号。`);
@@ -236,8 +244,8 @@ globalThis.ReviewWorkbook = (() => {
       reviewRows.push(index);
       cellsById.set(id, { cells, row, index });
     }
-    validateReviewColumn(parts, sheet, reviewRows);
-    return { ...sheet, records, cellsById };
+    const legacyValidations = validateReviewColumn(parts, sheet, reviewRows);
+    return { ...sheet, records, cellsById, legacyValidations };
   }
 
   function readMeta(book, meta, all) {
@@ -383,6 +391,8 @@ globalThis.ReviewWorkbook = (() => {
     const updates = new Map(records.map(record => [record.key, record]));
     check(updates.size === records.length && book.records.length === updates.size
       && book.records.every(record => updates.has(record.key)), "审核记录与原工作簿不匹配。");
+    check(records.length && records.every(record => states.includes(record.draft.status) && record.draft.status !== pending),
+      "全部记录均需完成审核后才可导出。");
     const edits = new Map();
     const changed = new Map();
     let sharedRemoved = 0;
@@ -391,16 +401,20 @@ globalThis.ReviewWorkbook = (() => {
       const cellsChanged = [];
       for (const base of sheet.records) {
         const record = updates.get(base.details.key);
-        if (record.draft.status !== Review.confirm(record).status) {
+        const status = record.draft.status;
+        if (status !== rejected && status !== Review.confirm(record).status) {
           throw new Error(`记录 ${record.id} 的人工审核情况需要重新确认。`);
         }
         const { row, cells, index: rowNumber } = sheet.cellsById.get(base.details.id);
         const resultFields = [...fields[kind], { id: "status", header: statusHeader }];
         for (const { id, header, money } of resultFields) {
           const value = id === "status" ? record.draft.status : record.draft.values[id];
-          if (value === (id === "status" ? base.status : base.values[id])) continue;
           const column = sheet.headers.get(header);
           let cell = cells.get(column);
+          const numeric = money && (status !== rejected || Review.validMoney(value));
+          const needsNumericCell = status !== rejected && numeric && value
+            && cell?.hasAttribute("t") && cell.getAttribute("t") !== "n";
+          if (value === (id === "status" ? base.status : base.values[id]) && !needsNumericCell) continue;
           if (!cell) {
             cell = sheet.doc.createElementNS(M, "c");
             cell.setAttribute("r", column + rowNumber);
@@ -409,12 +423,20 @@ globalThis.ReviewWorkbook = (() => {
           }
           if (cell.getAttribute("t") === "s") sharedRemoved++;
           cellsChanged.push([base.details.id, column, cell.cloneNode(true)]);
-          writeCell(cell, value, money);
+          writeCell(cell, value, numeric);
         }
       }
-      if (cellsChanged.length) {
+      const upgradedRules = [];
+      for (const { node: rule, index } of sheet.legacyValidations) {
+        upgradedRules.push([index, rule.cloneNode(true)]);
+        child(rule, "formula1").textContent = `"${states.join(",")}"`;
+        if (rule.getAttribute("error") === "请使用下拉列表中的五个选项。") {
+          rule.setAttribute("error", "请使用下拉列表中的六个选项。");
+        }
+      }
+      if (cellsChanged.length || upgradedRules.length) {
         edits.set(sheet.path, serialize(sheet.doc));
-        changed.set(sheet.path, cellsChanged);
+        changed.set(sheet.path, { cellsChanged, upgradedRules });
       }
     }
     if (sharedRemoved && book.stringsPath) {
@@ -442,9 +464,10 @@ globalThis.ReviewWorkbook = (() => {
         === book.sheets.filter(sheet => sheet.name !== META).map(sheet => sheet.name).join("\0")
       && reopened.records.length === records.length, "导出后的工作簿结构未通过完整性检查。");
     for (const sheet of reopened.details) {
-      const cellsChanged = changed.get(sheet.path);
-      if (!cellsChanged) continue;
-      const original = book.details.find(detail => detail.path === sheet.path);
+      check(!sheet.legacyValidations.length, `「${sheet.name}」的审核下拉框未升级为六项。`);
+      const changes = changed.get(sheet.path);
+      if (!changes) continue;
+      const { cellsChanged, upgradedRules } = changes;
       const originalXml = xml(book.parts, sheet.path);
       const existingCells = new Set([...elements(originalXml, "c")].map(cell => cell.getAttribute("r")));
       for (const [id, column, before] of cellsChanged) {
@@ -454,8 +477,15 @@ globalThis.ReviewWorkbook = (() => {
         if (existingCells.has(cell.getAttribute("r"))) cell.replaceWith(before);
         else cell.remove();
       }
+      const rules = elements(sheet.doc, "dataValidation");
+      for (const [index, before] of upgradedRules) {
+        const rule = rules[index];
+        check(rule?.getAttribute("sqref") === before.getAttribute("sqref")
+          && child(rule, "formula1")?.textContent === `"${states.join(",")}"`, "升级后的审核下拉框范围已变化。");
+        rule.replaceWith(before);
+      }
       check(serialize(sheet.doc) === serialize(originalXml),
-        `「${original.name}」的非审核单元格、公式或关键结构已变化。`);
+        `「${sheet.name}」的非审核单元格、公式或关键结构已变化。`);
     }
     const originals = new Map(book.records.map(record => [record.key, record]));
     for (const record of reopened.records) {

@@ -146,6 +146,18 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertEqual(verify(Namespace(run=run)), result)
         self.assertEqual(workbook.read_bytes(), original)
 
+    def test_v1_1_layout_preserves_workbook_and_validates_five_review_options(self):
+        from workbook import REVIEW_LAYOUT, REVIEW_STATES_V1_1
+
+        with patch('workbook.LAYOUT_VERSION', REVIEW_LAYOUT), patch('workbook.REVIEW_STATES', REVIEW_STATES_V1_1):
+            run = self.prepare_preview('v1-1')
+        workbook = Path(read_json(run / 'result.json')['output']) / '发票汇总.xlsx'
+        original = workbook.read_bytes()
+        final = finish(Namespace(run=run))
+        self.assertEqual(verify(Namespace(run=run)), final)
+        self.assertIn('review_workbench', final)
+        self.assertEqual(workbook.read_bytes(), original)
+
     def test_missing_duplicate_evidence_blocks_finish_without_touching_other_copies(self):
         run = self.prepare_preview('missing')
         result = read_json(run / 'result.json')
@@ -855,6 +867,12 @@ class InvoiceWorkflowTest(unittest.TestCase):
             dxfs = styles.find(f'{MAIN_NS}dxfs')
             for number, visible in [(2, 14), (3, 11)]:
                 doc = ElementTree.fromstring(archive.read(f'xl/worksheets/sheet{number}.xml'))
+                review_col = 'N' if number == 2 else 'K'
+                review = next(rule for rule in doc.iter(f'{MAIN_NS}dataValidation')
+                              if rule.get('sqref', '').startswith(review_col + '2'))
+                self.assertEqual(review.get('type'), 'list')
+                self.assertEqual(review.findtext(f'{MAIN_NS}formula1'),
+                                 '"未审核,核对无误,修改后确认,核对完成（存在无法确定项）,修改后确认（存在无法确定项）,审核不通过"')
                 pane = doc.find(f'.//{MAIN_NS}pane')
                 self.assertEqual((pane.get('xSplit'), pane.get('ySplit')), ('1', '1'))
                 self.assertEqual(doc.find(f'.//{MAIN_NS}col[@hidden="1"]').get('min'), str(visible + 1))
