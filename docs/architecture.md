@@ -16,7 +16,9 @@
 | Environment | `environment.py` 初始化、验证和复用根目录下的 `.venv`。 |
 | Initialization | `initialization.py` 创建任务目录并校验原件副本。 |
 | Full Processing | `invoice.py` 扫描、分类、校验、归档证据及生成完整结果。 |
-| Incremental Processing | `incremental.py` 根据已有的完成表验证并追加明细，复用识别结果及工作簿生成规则。 |
+| Incremental Processing | `incremental.py` 独立验证本批暂存表，合并结构化历史及新增记录，然后重新生成并整套发布。 |
+
+完整整理与补录使用各自的临时运行目录和发布逻辑。任务结果中的 `.invoice-data.json` 记录与完成表对应的业务数据和稳定来源身份。补录从当前完成表读取人工修改，并使用同一套字段映射、渲染和验证函数生成最终工作簿。
 
 ## 1. 核心架构决策
 

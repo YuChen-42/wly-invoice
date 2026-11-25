@@ -16,13 +16,13 @@ from PIL import Image
 import shutil
 sys.path.insert(0, sys.argv[1])
 from invoice import prepare, save_json
-from workspace import begin_run, commit_run, FULL, INCREMENTAL, OUTPUT, RUN
+from workspace import begin_run, commit_run, FULL, INCREMENTAL, INCREMENTAL_RUN, OUTPUT, RUN
 
 root = Path(sys.argv[2]).resolve()
 task = root / '本月报销'
 full = sys.argv[3] == 'full'
 mode = 'full' if full else 'incremental'
-run = task / RUN
+run = task / (RUN if full else INCREMENTAL_RUN)
 source = task / (FULL if full else INCREMENTAL)
 for folder in (root / '.venv', task / FULL, task / INCREMENTAL, task / OUTPUT):
     folder.mkdir(parents=True, exist_ok=True)

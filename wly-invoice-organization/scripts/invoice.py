@@ -82,7 +82,7 @@ def input_file(source, entry):
     return path
 
 
-def scan(args, *, managed=None):
+def scan(args, *, managed=None, exclude=None):
     source = args.input.resolve(strict=True)
     if not source.is_dir():
         raise ValueError('输入必须是目录')
@@ -130,7 +130,7 @@ def scan(args, *, managed=None):
             except OSError as error:
                 yield {'path': relative, 'issue': str(error)}
 
-    files = list(collect(source))
+    files = [entry for entry in collect(source) if exclude is None or not exclude(entry)]
     for index, entry in enumerate(files, managed.get('next_source', 1) if managed else 1):
         entry.update(id=f'SRC-{index:03}', candidate='issue' not in entry)
     manifest = {'input': str(source), 'output': str(output), 'files': files}
@@ -456,12 +456,32 @@ def duplicate_partitions(files):
     return [members for members in partitions.values() if len(members) > 1]
 
 
-def duplicate_groups(files):
+def duplicate_groups(files, *, previous_groups=()):
+    previous = {group['id']: group['conflict_reasons'] for group in previous_groups}
+    next_id = max((int(group_id.split('-')[1]) for group_id in previous), default=0)
+    used = set()
     groups = []
+    if previous:
+        former_group = {}
+        for entry in files:
+            group_id = entry.pop('group', None)
+            if group_id not in previous:
+                continue
+            former_group[entry['id']] = group_id
+            reasons = previous[group_id]
+            if reasons and entry['issues'][-len(reasons):] == reasons:
+                del entry['issues'][-len(reasons):]
+    else:
+        former_group = {}
     for members in duplicate_partitions(files):
         kind = 'invoice' if members[0]['kind'] == 'invoice' else 'screenshot'
         reasons = conflict_reasons(kind, members)
-        group_id = f'DUP-{len(groups) + 1:03}'
+        group_id = next((former_group[member['id']] for member in members
+                         if member['id'] in former_group and former_group[member['id']] not in used), None)
+        if group_id is None:
+            next_id += 1
+            group_id = f'DUP-{next_id:03}'
+        used.add(group_id)
         for member in members:
             member['group'] = group_id
             member['issues'].extend(reasons)
@@ -657,6 +677,56 @@ def detail_sheet_parts(archive):
         yield kind, path, document
 
 
+def review_metadata(archive, strings):
+    from workbook import REVIEW_FIELDS, REVIEW_META_HEADERS, REVIEW_META_SHEET
+
+    root = 'xl/workbook.xml'
+    workbook = ElementTree.fromstring(archive.read(root))
+    sheet = workbook.find(f'{MAIN_NS}sheets/{MAIN_NS}sheet[@name="{REVIEW_META_SHEET}"]')
+    if sheet is None:
+        return {}
+    if sheet.get('state') not in ('hidden', 'veryHidden'):
+        raise ValueError('人工审核元数据工作表必须隐藏')
+    document = relationship_part(archive, root, sheet_relationships(archive, root), sheet.attrib[REL_ID], 'worksheet')
+    rows = workbook_rows(document, strings)
+    if (rows.pop('1', {}) != {'A': '版本', 'B': '1'}
+            or rows.pop('2', {}) != dict(zip('ABC', REVIEW_META_HEADERS))):
+        raise ValueError('人工审核字段元数据结构无效')
+    result = {}
+    for row in rows.values():
+        key = row['A'], row['B']
+        fields = row['C'].split(',')
+        if (key in result or key[0] not in REVIEW_FIELDS or len(set(fields)) != len(fields)
+                or not set(fields) <= REVIEW_FIELDS[key[0]].keys()):
+            raise ValueError('人工审核字段元数据不匹配或重复')
+        result[key] = fields
+    return result
+
+
+def inherit_unclassified(archive, strings, files):
+    from workbook import SHEET_NAMES, UNCLASSIFIED
+
+    workbook = 'xl/workbook.xml'
+    doc = ElementTree.fromstring(archive.read(workbook))
+    sheet = doc.find(f'{MAIN_NS}sheets/{MAIN_NS}sheet[@name="{SHEET_NAMES[3]}"]')
+    relationships = sheet_relationships(archive, workbook)
+    ref = sheet.attrib[REL_ID]
+    doc = relationship_part(archive, workbook, relationships, ref, 'worksheet')
+    target = relationships[ref]['Target']
+    path = target.lstrip('/') if target.startswith('/') else normpath(join('xl', target))
+    notes = sheet_notes(archive, path, sheet_relationships(archive, path), with_authors=True)
+    sources = {entry['id']: entry for entry in files if entry.get('kind') == 'unclassified'}
+    for index, row in workbook_rows(doc, strings).items():
+        if index == '1' or not row.get('A'):
+            continue
+        entry = sources[row['A']]
+        entry['file_edits'] = {
+            'values': {field: row.get(col) for col, field in zip('EF', UNCLASSIFIED[4:6])},
+            'notes': {field: notes[col + index] for col, field in zip('ABCDEFG', UNCLASSIFIED)
+                      if col + index in notes},
+        }
+
+
 def prior_cell(row, cells, col, index, *, boolean=False, money=False):
     value = row.get(col)
     cell = cells.get(f'{col}{index}')
@@ -716,21 +786,27 @@ def read_detail_edits(rows, index, cols, cells, notes, kind):
     return {'values': values, 'baselines': baselines, 'notes': user_notes}
 
 
-def previous_workbook_edits(path, files):
-    from workbook import DETAIL_SHEETS, INVOICE_SOURCE, REPEAT, ROW_KEY, detail_records
+def previous_workbook_edits(path, files, *, strict=False):
+    from workbook import (
+        DETAIL_SHEETS, INVOICE_SOURCE, REPEAT, REVIEW, REVIEW_FIELDS, REVIEW_STATES, ROW_KEY,
+        detail_records, record_id,
+    )
 
     warnings = []
     with ZipFile(path) as archive:
         strings = shared_strings(archive)
+        metadata = review_metadata(archive, strings) if strict else {}
         for kind, sheet_path, doc in detail_sheet_parts(archive):
             entries = [entry for entry in files if entry.get('kind') == kind]
-            records = {key: (entry, position) for entry in entries
-                       for position, _, key in detail_records(entry) if key}
+            records = {(record_id(entry, position), key) if strict else key: (entry, position)
+                       for entry in entries for position, _, key in detail_records(entry) if key or strict}
             rows = workbook_rows(doc, strings)
             cols = {name: col for col, name in rows.pop('1', {}).items() if name}
             if '记录编号' not in cols:
                 raise ValueError(f'前次工作簿 {kind} 缺少记录编号')
             key_col = cols.get(ROW_KEY) or (cols.get(INVOICE_SOURCE) if kind == 'invoice' else None)
+            if strict and (key_col is None or REVIEW not in cols):
+                raise ValueError(f'前次工作簿 {kind} 缺少行匹配键或人工审核情况')
             rels = sheet_relationships(archive, sheet_path)
             notes = sheet_notes(archive, sheet_path, rels, with_authors=True)
             cells = {cell.attrib['r']: cell for cell in doc.iter(f'{MAIN_NS}c')}
@@ -740,10 +816,14 @@ def previous_workbook_edits(path, files):
             seen = set()
             unmatched = 0
             for index, row in rows.items():
-                if not row.get(cols['记录编号']):
+                identifier = row.get(cols['记录编号'])
+                if not identifier:
                     continue
-                match = records.get(row.get(key_col)) if key_col else matches.get(index)
+                key = (identifier, row.get(key_col)) if strict else row.get(key_col)
+                match = records.get(key) if key_col else matches.get(index)
                 if match is None:
+                    if strict:
+                        raise ValueError(f'完成表记录 {identifier} 与历史快照的身份不符')
                     edit = read_detail_edits(rows, index, cols, cells, notes, kind)
                     if (any(value != edit['baselines'][field] for field, value in edit['values'].items())
                             or any(comment['author'] != '发票整理' for comment in edit['notes'].values())):
@@ -757,10 +837,27 @@ def previous_workbook_edits(path, files):
                 edit = read_detail_edits(rows, index, cols, cells, notes, kind)
                 if old_note := edit['notes'].pop('重复处理结果', None):
                     edit['notes'].setdefault(REPEAT, old_note)
+                if strict:
+                    status = row.get(cols[REVIEW])
+                    if status not in REVIEW_STATES:
+                        raise ValueError(f'{identifier} 的历史审核状态无效')
+                    unknown = metadata.pop((kind, identifier), None)
+                    blank = [field for field, name in REVIEW_FIELDS[kind].items() if row.get(cols[name]) is None]
+                    if unknown is None:
+                        unknown = blank if status in REVIEW_STATES[3:5] else []
+                    if not set(unknown) <= set(blank):
+                        raise ValueError(f'{identifier} 的无法确定字段与审核记录不符')
+                    edit.update(review=status, unknown=unknown, preserve_notes=True)
                 entry.setdefault('edits', {})[str(position)] = edit
+            if strict and len(seen) != len(records):
+                raise ValueError(f'完成表 {kind} 存在缺失的历史记录')
             if unmatched:
                 name = DETAIL_SHEETS[kind]
                 warnings.append(f'上一份工作簿的{name}中有 {unmatched} 条人工修改记录无法匹配本次来源。')
+        if metadata:
+            raise ValueError('完成表包含无法匹配的审核记录元数据')
+        if strict:
+            inherit_unclassified(archive, strings, files)
     return warnings
 
 
@@ -812,7 +909,7 @@ def previous_evidence_rows(path, doc, rows, cols, rels, kind, entries):
     return matches
 
 
-def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, layout_version):
+def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, layout_version, *, check_values=False):
     from workbook import (
         EDITABLE, INCLUDE, INVOICE_BASELINE, INVOICE_CHECKBOX, INVOICE_SOURCE, REPEAT,
         REVIEW, ROW_KEY, SCREEN_ORDER_NAMES, STATES, checkbox_fields, checkbox_value_column,
@@ -881,7 +978,8 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, la
                    for item in validations):
             raise ValueError('替票状态下拉框缺失或选项不正确')
 
-    notes = sheet_notes(archive, sheet, relationships)
+    comments = sheet_notes(archive, sheet, relationships, with_authors=True)
+    notes = {address: comment['text'] for address, comment in comments.items()}
     if manual or INVOICE_CHECKBOX in columns:
         cells = {cell.attrib['r']: cell for cell in doc.iter(f'{MAIN_NS}c')}
     if manual:
@@ -919,11 +1017,16 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, la
         elif row.get(link_col) != '证据不可用':
             raise ValueError(f'{record_id} 缺少证据异常状态')
         if kind == 'unclassified':
-            if (row.get('E') != '待人工分类' or row.get('F') != '\n'.join(entry['issues'])[:32767]
+            edit = entry.get('file_edits', {})
+            values = edit.get('values', {})
+            if (row.get('E') != values.get('分类状态', '待人工分类')
+                    or row.get('F') != values.get('异常原因', '\n'.join(entry['issues'])[:32767])
                     or row.get('B') != Path(entry['path']).name
                     or row.get('C') != (entry['ext'][1:].upper() if entry['ext'] in ('.pdf', '.ofd') else '图片')
                     or row.get('D') != (str(entry['size']) if entry.get('size') is not None else None)):
                 raise ValueError(f'{record_id} 的待分类记录不完整')
+            if check_values:
+                verify_preserved_notes(comments, columns, index, edit.get('notes', {}))
             continue
         if manual:
             data = detail_data(entry, position, order, key, groups)
@@ -943,7 +1046,9 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, la
                     raise ValueError(f'{record_id} 缺少 {field} 的 Boolean 复选框值')
                 col, storage_row = checkbox_storage_cell(row, sheet_columns, field)
                 expected_controls[address] = col + storage_row
-                prior_cell(rows.get(storage_row, {}), cells, col, storage_row, boolean=True)
+                stored = prior_cell(rows.get(storage_row, {}), cells, col, storage_row, boolean=True)
+                if check_values and stored != data[field]:
+                    raise ValueError(f'{record_id} 的 {field} 与结构化数据不符')
                 baseline = EDITABLE[kind][field]
                 if prior_cell(row, cells, columns[baseline], index, boolean=True) != data[baseline]:
                     raise ValueError(f'{record_id} 的 {field} 初始值不符')
@@ -951,9 +1056,23 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, la
                 cell = cells.get(columns[field] + index)
                 if cell is None or cell.find(f'{MAIN_NS}f') is None:
                     raise ValueError(f'{record_id} 缺少 {field} 公式')
+            if check_values:
+                for field, value in data.items():
+                    if field not in columns or field in checkbox_fields(kind):
+                        continue
+                    actual = prior_cell(row, cells, columns[field], index, boolean=isinstance(value, bool),
+                                        money=field in ('实际支付金额', '价税合计（小写）', '初始金额', '初始合计'))
+                    expected_value = (value[:32767] or None) if isinstance(value, str) else value
+                    if actual != expected_value:
+                        raise ValueError(f'{record_id} 的 {field} 与结构化数据不符')
+                edit = entry.get('edits', {}).get(str(position), {})
+                if edit.get('preserve_notes'):
+                    verify_preserved_notes(comments, columns, index, edit['notes'])
         note_col = columns[REPEAT if manual else '重复处理结果'] if conflict else link_col
         text = notes.get(note_col + index, '')
-        if (entry['issues'] and not text) or (entry.get('parse_failed') and '解析失败:' not in text):
+        saved_note = entry.get('edits', {}).get(str(position), {}).get('preserve_notes') and (
+            entry.get('edits', {}).get(str(position), {}).get('notes', {}).get(REPEAT if conflict else '源文件'))
+        if (entry['issues'] and not text) or (entry.get('parse_failed') and '解析失败:' not in text and not saved_note):
             raise ValueError(f'{record_id} 缺少异常 Notes')
         if manual:
             continue
@@ -991,10 +1110,18 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, la
         raise ValueError(f'{kind} 的工作簿链接与对应证据副本不匹配')
 
 
-def verify_workbook(workbook, evidence_root, result):
+def verify_preserved_notes(comments, columns, index, saved):
+    for field, note in saved.items():
+        if field in columns and note['text']:
+            expected = {'text': note['text'][:32767], 'author': note['author'] or '发票整理'}
+            if comments.get(columns[field] + index) != expected:
+                raise ValueError(f'历史 Notes 未正确继承：{field} {index}')
+
+
+def verify_workbook(workbook, evidence_root, result, *, check_values=False):
     from workbook import (
         FILE_METRICS, INVOICE_SUMMARY_LAYOUT, MANUAL_LAYOUT, SHEET_NAMES,
-        SUMMARY_FILE_ROW, SUMMARY_TOTAL_ROW, UNCLASSIFIED, detail_records, file_counts, invoice_headers,
+        REVIEW_META_SHEET, SUMMARY_FILE_ROW, SUMMARY_TOTAL_ROW, UNCLASSIFIED, detail_records, file_counts, invoice_headers,
         is_business_layout, record_id, screenshot_headers,
         verify_dashboard,
     )
@@ -1045,10 +1172,15 @@ def verify_workbook(workbook, evidence_root, result):
     with ZipFile(workbook) as archive_file:
         doc = ElementTree.fromstring(archive_file.read('xl/workbook.xml'))
         sheets = doc.findall(f'{MAIN_NS}sheets/{MAIN_NS}sheet')
-        if (tuple(sheet.attrib['name'] for sheet in sheets) != layout
-                or any(sheet.get('state', 'visible') != 'visible' for sheet in sheets)):
+        core_sheets = sheets[:-1] if sheets and sheets[-1].get('name') == REVIEW_META_SHEET else sheets
+        if (tuple(sheet.attrib['name'] for sheet in core_sheets) != layout
+                or any(sheet.get('state', 'visible') != 'visible' for sheet in core_sheets)):
             raise ValueError('可见工作表不符合 Excel 设计')
         strings = shared_strings(archive_file)
+        expected_meta = {(kind, record): flags for kind, records in expected.items() for record, (entry, _, pos, _) in records.items()
+                         if (flags := entry.get('edits', {}).get(str(pos), {}).get('unknown'))}
+        if review_metadata(archive_file, strings) != expected_meta:
+            raise ValueError('人工审核字段元数据与结构化数据不符')
         for index, name in enumerate(layout):
             sheet = f'xl/worksheets/sheet{index + 1}.xml'
             doc = ElementTree.fromstring(archive_file.read(sheet))
@@ -1085,7 +1217,8 @@ def verify_workbook(workbook, evidence_root, result):
                             raise ValueError(f'总览统计与文件结果不符: {label}')
             else:
                 kind, headers = details[index - 1]
-                verify_detail(archive_file, sheet, doc, rows, headers, kind, groups, expected[kind], layout_version)
+                verify_detail(archive_file, sheet, doc, rows, headers, kind, groups, expected[kind], layout_version,
+                              check_values=check_values)
 
 
 def publish_directory(staged, target):

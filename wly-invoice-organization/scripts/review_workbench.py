@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import PurePosixPath
 import re
+import shutil
 
 from workbook import EDITABLE, REVIEW, REVIEW_FIELDS, evidence_link_target
 
@@ -102,6 +103,12 @@ def review_payload(canonical, workbook, output, workbook_name, *, previous=None,
         elif (evidence_root is not None and prior.get('path') == path and prior_pages
               and all(PurePosixPath(page).parts[:-1] == (*PurePosixPath(preview_directory).parts, source_id)
                       and (evidence_root / page).is_file() for page in prior_pages)):
+            from invoice import safe_evidence
+
+            for relative in prior_pages:
+                destination = output / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(safe_evidence(evidence_root, relative), destination)
             resource = {'pages': prior_pages}
         elif suffix == '.pdf' or suffix in IMAGE_CONVERSIONS:
             convert = pdf_previews if suffix == '.pdf' else image_previews
@@ -113,6 +120,21 @@ def review_payload(canonical, workbook, output, workbook_name, *, previous=None,
         else:
             resource = {'pages': [path]}
         source.update(resource)
+    dataset = sha256(workbook).hexdigest()
+    predecessors = [previous.get('datasetId'), *previous.get('previousDatasets', [])]
+    return {
+        'schema': 1,
+        'datasetId': dataset,
+        **({'previousDatasets': list(dict.fromkeys(value for value in predecessors
+              if isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value) and value != dataset))}
+           if previous else {}),
+        'workbookName': workbook_name,
+        'records': review_records(canonical),
+        'sources': sources,
+    }
+
+
+def review_records(canonical):
     records = []
     for kind, rows in canonical['records'].items():
         fields = REVIEW_FIELDS[kind]
@@ -133,18 +155,7 @@ def review_payload(canonical, workbook, output, workbook_name, *, previous=None,
                 'unknown': record['unknown'],
                 'excel': record['excel'],
             })
-    dataset = sha256(workbook).hexdigest()
-    predecessors = [previous.get('datasetId'), *previous.get('previousDatasets', [])]
-    return {
-        'schema': 1,
-        'datasetId': dataset,
-        **({'previousDatasets': list(dict.fromkeys(value for value in predecessors
-              if isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value) and value != dataset))}
-           if previous else {}),
-        'workbookName': workbook_name,
-        'records': records,
-        'sources': sources,
-    }
+    return records
 
 
 def render_preloaded_workbench(template, destination, canonical, workbook, output, workbook_name, *,

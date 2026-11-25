@@ -41,6 +41,8 @@ REMARK = '备注'
 ROW_KEY = '行匹配键'
 CHECKBOX_INDEX = '控件序号'
 REVIEW = '人工审核情况'
+REVIEW_META_SHEET = '_HTML_Review'
+REVIEW_META_HEADERS = ('工作表类型', '记录编号', '无法确定字段')
 REVIEW_STATES_V1_1 = ('未审核', '核对无误', '修改后确认', '核对完成（存在无法确定项）', '修改后确认（存在无法确定项）')
 REVIEW_STATES = (*REVIEW_STATES_V1_1, '审核不通过')
 SCREEN_VISIBLE = (INCLUDE, *SCREEN_ORDER_NAMES, BUSINESS_TYPE, *SCREEN[:7], REPEAT, REMARK, '源文件')
@@ -174,6 +176,8 @@ def screenshot_id(entry, index):
 
 
 def record_id(entry, index):
+    if identities := entry.get('identities'):
+        return identities[index - 1][0]
     if entry['kind'] == 'nonstandard':
         return f"NSR-{entry['first_record'] + index - 1:03}"
     return screenshot_id(entry, index) if entry['kind'] == 'screenshot' else invoice_id(entry)
@@ -231,15 +235,17 @@ def invoice_headers(layout_version, business_layout=False):
 
 def source_key(entry):
     if fingerprint := entry.get('original_sha256'):
-        return sha256(f'{fingerprint}:{entry["path"]}'.encode('utf-8')).hexdigest()
+        scope = f'{entry["id"]}:' if entry.get('incremental_batch') else ''
+        return sha256(f'{scope}{fingerprint}:{entry["path"]}'.encode('utf-8')).hexdigest()
     return None
 
 
 def detail_records(entry):
     """Use a unique order boundary when available and the card position otherwise."""
     key = source_key(entry)
+    identities = entry.get('identities')
     if entry['kind'] == 'invoice':
-        yield 1, None, key
+        yield 1, None, identities[0][1] if identities else key
         return
     orders = entry['orders'] or [None]
     boundaries = Counter(order['boundary'] for order in orders if order and order.get('boundary'))
@@ -249,7 +255,8 @@ def detail_records(entry):
             suffix = f'boundary:{boundary}'
         else:
             suffix = f'{"order" if order else "pending"}:{len(orders)}:{index}'
-        yield index, order, f'{key}:{suffix}' if key else None
+        row_key = identities[index - 1][1] if identities else f'{key}:{suffix}' if key else None
+        yield index, order, row_key
 
 
 def repeat_label(entry, groups):
@@ -278,7 +285,7 @@ def detail_data(entry, index, order, key, groups):
         classification = (order or {}).get('business_type', entry.get('business_type', UNDECIDED))
         remark = (order or {}).get('remark')
     else:
-        data = {INCLUDE: True, '记录编号': invoice_id(entry), '发票号码': entry['number'],
+        data = {INCLUDE: True, '记录编号': record_id(entry, index), '发票号码': entry['number'],
                 '项目名称': '\n'.join(entry['items'] or ()) or None, '价税合计（小写）': number(entry['amount']),
                 INVOICE_CHECKBOX: '替票' in PurePosixPath(entry['path']).name}
         classification = entry.get('business_type', UNDECIDED)
@@ -288,6 +295,7 @@ def detail_data(entry, index, order, key, groups):
     for field, baseline in EDITABLE[kind].items():
         data[baseline] = data[field]
     edit = entry.get('edits', {}).get(str(index), {})
+    data[REVIEW] = edit.get('review', REVIEW_STATES[0])
     for field, value in edit.get('values', {}).items():
         data[field] = value
         data[EDITABLE[kind][field]] = edit['baselines'][field]
@@ -316,9 +324,10 @@ def canonical_data(result):
                 for name in (header, EDITABLE[kind][header]):
                     if isinstance(cells[name], str):
                         cells[name] = cells[name][:32767]
+            edit = entry.get('edits', {}).get(str(index), {})
             records[kind].append({
                 'entry': entry, 'index': index, 'order': order, 'cells': cells,
-                'source': source, 'unknown': [],
+                'source': source, 'unknown': edit.get('unknown', []),
             })
     return {'result': result, 'records': records, 'sources': sources}
 
@@ -469,12 +478,13 @@ def detail_notes(ws, row, entry, index, order, data, cols):
     for name in edit.get('values', {}):
         if name in cols and name not in notes and data[name] != edit['baselines'][name]:
             notes[name] = [f'已保留用户对「{name}」的修改。']
-    if order and order['amount'] is None and order['reason']:
+    if order and order['amount'] is None and order['reason'] and (not edit.get('preserve_notes')
+            or '实际支付金额' not in saved):
         existing = notes.setdefault('实际支付金额', [])
         if order['reason'] not in existing:
             existing.append(order['reason'])
     issue_field = REPEAT if data[REPEAT].startswith('重复冲突 ') else '源文件'
-    if messages := source_notes(entry):
+    if (messages := source_notes(entry)) and (not edit.get('preserve_notes') or issue_field not in saved):
         existing = notes.setdefault(issue_field, [])
         if '\n'.join(messages) not in '\n'.join(existing):
             existing.extend(messages)
@@ -582,13 +592,17 @@ def unclassified_sheet(ws, files, fs):
                  files, 'UnclassifiedFiles', 0, fs, {}, styles)
     for row, entry in enumerate(files, 1):
         reason = '\n'.join(entry['issues'])
+        edit = entry.get('file_edits', {})
+        values = edit.get('values', {})
         name = Path(entry['path']).name
         data = (entry['id'], name, entry['ext'][1:].upper() if entry['ext'] in ('.pdf', '.ofd') else '图片', entry.get('size'),
-                '待人工分类', reason[:32767], None)
+                values.get('分类状态', '待人工分类'), values.get('异常原因', reason[:32767]), None)
         write_row(ws, row, data, {}, {}, styles, fs)
         lines = sum(max(1, (len(line) + 22) // 23) for line in reason.splitlines())
         ws.set_row(row, min(390, max(26, 17 * lines + 4)))
         link(ws, row, 6, entry.get('evidence'), fs)
+        for field, comment in edit.get('notes', {}).items():
+            note(ws, row, UNCLASSIFIED.index(field), [comment['text']], comment['author'])
     if not files:
         write_row(ws, 1, [None] * len(UNCLASSIFIED), {}, {}, styles, fs)
 
@@ -888,6 +902,15 @@ def render_workbook(canonical, temp_dir):
                 sheet = book.add_worksheet(DETAIL_SHEETS[kind])
                 orders.extend(business_sheet(sheet, canonical['records'][kind], fs, kind, layout_version, business_layout))
             summary_sheet(summary, result, orders, invoices, fs)
+            metadata = [(kind, record['cells']['记录编号'], ','.join(record['unknown']))
+                        for kind, records in canonical['records'].items() for record in records if record['unknown']]
+            if metadata:
+                sheet = book.add_worksheet(REVIEW_META_SHEET)
+                sheet.hide()
+                sheet.write_row(0, 0, ('版本', '1'))
+                sheet.write_row(1, 0, REVIEW_META_HEADERS)
+                for row, values in enumerate(metadata, 2):
+                    sheet.write_row(row, 0, values)
             summary.activate()
         write_checkbox_forms(template, output)
     return output.getvalue()
