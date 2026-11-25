@@ -11,7 +11,7 @@ import re
 import shutil
 import sys
 from tempfile import TemporaryDirectory
-from urllib.parse import unquote
+from urllib.parse import unquote, urlencode
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
@@ -425,11 +425,17 @@ def duplicate_groups(files):
 
 
 def report(result):
-    from workbook import file_counts
+    from workbook import LAYOUT_VERSION, file_counts
 
     files, groups = result['files'], result['groups']
+    workbook = Path(result['output']) / WORKBOOK
+    template = Path(__file__).resolve().parents[1] / 'assets' / 'review-workbench' / 'index.html'
+    review = {}
+    if result['phase'] == 'final' and result.get('layout_version', 1) >= LAYOUT_VERSION:
+        review = {'review_workbench': template.as_uri() + '#' + urlencode({'workbook': str(workbook)})}
     return {
-        'workbook': str(Path(result['output']) / WORKBOOK),
+        'workbook': str(workbook),
+        **review,
         'phase': result['phase'],
         'source_count': len(files),
         **file_counts(files),
@@ -747,7 +753,7 @@ def previous_evidence_rows(path, doc, rows, cols, rels, kind, entries):
 def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
     from workbook import (
         EDITABLE, INCLUDE, INVOICE_BASELINE, INVOICE_CHECKBOX, INVOICE_SOURCE, INVOICE_VISIBLE, REPEAT,
-        ROW_KEY, SCREEN_ORDER_NAMES, SCREEN_VISIBLE, STATES, checkbox_fields, checkbox_value_column,
+        REVIEW, REVIEW_STATES, ROW_KEY, SCREEN_ORDER_NAMES, SCREEN_VISIBLE, STATES, checkbox_fields, checkbox_value_column,
         detail_data, detail_formulas, screenshot_order_names, source_key,
     )
     from xlsxwriter.utility import xl_cell_to_rowcol, xl_col_to_name
@@ -762,13 +768,14 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
         raise ValueError(f'{kind} 缺少 Excel 表格')
     relationships = sheet_relationships(archive, sheet)
     table = relationship_part(archive, sheet, relationships, table_ref.attrib[REL_ID], 'table')
-    if table.find(f'{MAIN_NS}autoFilter') is None:
+    table_filter = table.find(f'{MAIN_NS}autoFilter')
+    if table_filter is None:
         raise ValueError(f'{kind} 缺少 Excel 表格筛选')
     pane = doc.find(f'{MAIN_NS}sheetViews/{MAIN_NS}sheetView/{MAIN_NS}pane')
     if pane is None or pane.get('state') != 'frozen' or pane.get('ySplit') != '1':
         raise ValueError(f'{kind} 上未冻结首行')
     if manual:
-        visible = len(SCREEN_VISIBLE if kind == 'screenshot' else INVOICE_VISIBLE)
+        visible = len(SCREEN_VISIBLE if kind == 'screenshot' else INVOICE_VISIBLE) + (REVIEW in columns)
         hidden = {index for col in doc.findall(f'{MAIN_NS}cols/{MAIN_NS}col') if col.get('hidden') == '1'
                   for index in range(int(col.attrib['min']), int(col.attrib['max']) + 1)}
         if (pane.get('xSplit') != '1' or hidden.intersection(range(1, visible + 1))
@@ -785,8 +792,22 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
                 raise ValueError(f'{kind} 的 Boolean 储存列须隐藏在表格之外')
     if kind in PARSE_KINDS and not doc.findall(f'{MAIN_NS}conditionalFormatting/{MAIN_NS}cfRule'):
         raise ValueError(f'{kind} 缺少条件格式规则')
+    validations = doc.findall(f'{MAIN_NS}dataValidations/{MAIN_NS}dataValidation')
+    if REVIEW in columns:
+        col = columns[REVIEW]
+        last_row = max(2, len(expected) + 1)
+        filter_end = xl_cell_to_rowcol(table_filter.attrib['ref'].split(':')[-1])
+        table_columns = [item.get('name') for item in table.findall(f'{MAIN_NS}tableColumns/{MAIN_NS}tableColumn')]
+        if (table_columns != list(headers) or table_filter.get('ref') != table.get('ref')
+                or filter_end != (last_row - 1, len(headers) - 1)
+                or not any(item.get('type') == 'list'
+                           and (item.get('sqref') or '').split(':')[0] == col + '2'
+                           and item.get('sqref', '').split(':')[-1].startswith(col)
+                           and xl_cell_to_rowcol(item.attrib['sqref'].split(':')[-1])[0] >= last_row - 1
+                           and item.findtext(f'{MAIN_NS}formula1') == '"' + ','.join(REVIEW_STATES) + '"'
+                           for item in validations)):
+            raise ValueError(f'{kind} 的人工审核情况未纳入表格或缺少正确的五选项下拉框')
     if kind == 'screenshot':
-        validations = doc.findall(f'{MAIN_NS}dataValidations/{MAIN_NS}dataValidation')
         substitution_cell = columns['替票状态'] + '2'
         if not any(item.get('type') == 'list'
                    and (item.get('sqref') or '').split(':', 1)[0] == substitution_cell
@@ -823,6 +844,8 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
     link_col = columns['源文件']
     for record_id, (entry, order, position, key) in expected.items():
         index, row = data_rows[record_id]
+        if REVIEW in columns and row.get(columns[REVIEW]) not in REVIEW_STATES:
+            raise ValueError(f'{record_id} 的人工审核情况缺失或无效')
         conflict = bool(groups.get(entry.get('group'), {}).get('conflict_reasons'))
         address = link_col + index
         if entry.get('evidence'):
@@ -899,7 +922,7 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected):
 
 def verify_workbook(workbook, evidence_root, result):
     from workbook import (
-        FILE_METRICS, INVOICE_SUMMARY_LAYOUT, LAYOUT_VERSION, SHEET_NAMES, SUMMARY_FILE_ROW, SUMMARY_TOTAL_ROW,
+        FILE_METRICS, INVOICE_SUMMARY_LAYOUT, MANUAL_LAYOUT, SHEET_NAMES, SUMMARY_FILE_ROW, SUMMARY_TOTAL_ROW,
         UNCLASSIFIED, detail_records, file_counts, invoice_headers, invoice_id, screenshot_headers, screenshot_id,
     )
 
@@ -911,7 +934,7 @@ def verify_workbook(workbook, evidence_root, result):
     if current:
         details.append(('unclassified', UNCLASSIFIED))
     expected = {kind: {} for kind, _ in details}
-    manual = layout_version >= LAYOUT_VERSION
+    manual = layout_version >= MANUAL_LAYOUT
     groups = {group['id']: group for group in result['groups']}
     copies = set()
     for entry in result['files']:
@@ -1069,7 +1092,7 @@ def verify_sources(manifest, result):
 
 
 def verify_groups(result):
-    from workbook import LAYOUT_VERSION
+    from workbook import MANUAL_LAYOUT
 
     files = result['files']
     groups = {group['id']: group for group in result['groups']}
@@ -1093,7 +1116,7 @@ def verify_groups(result):
         conflicted = bool(group['conflict_reasons'])
         if conflict_reasons(kind, members, legacy=legacy) and not conflicted:
             raise ValueError(f'{group_id} 的重复组冲突保护缺失')
-        if result.get('layout_version', 1) >= LAYOUT_VERSION:
+        if result.get('layout_version', 1) >= MANUAL_LAYOUT:
             if group['conflict_reasons'] != conflict_reasons(kind, members):
                 raise ValueError(f'{group_id} 的冲突原因与解析结果不符')
         elif any(entry.get('removed') for entry in members) and conflicted:
@@ -1101,7 +1124,7 @@ def verify_groups(result):
     for entry in files:
         if entry.get('group') is not None and entry['id'] not in grouped_sources:
             raise ValueError(f"{entry['id']} 不属于任何有效重复组")
-        if result.get('layout_version', 1) >= LAYOUT_VERSION and entry.get('removed'):
+        if result.get('layout_version', 1) >= MANUAL_LAYOUT and entry.get('removed'):
             raise ValueError(f"{entry['id']} 的明细和证据必须保留")
 
 

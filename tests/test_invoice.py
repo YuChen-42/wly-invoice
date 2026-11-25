@@ -8,6 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
@@ -108,6 +109,9 @@ class InvoiceWorkflowTest(unittest.TestCase):
         result = finish(Namespace(run=run))
         self.assertEqual(verify(Namespace(run=run)), result)
         self.assertEqual(finish(Namespace(run=run)), result)
+        workbench = urlsplit(result['review_workbench'])
+        self.assertTrue(workbench.path.endswith('/review-workbench/index.html'))
+        self.assertEqual(parse_qs(workbench.fragment)['workbook'], [str(path)])
         self.assertEqual(path.read_bytes(), old)
         self.assertEqual((result['screenshot_rows'], result['invoice_rows']), (7, 4))
         self.assertEqual([result[name] for name in ('duplicate_screenshot_groups', 'duplicate_screenshot_records',
@@ -200,9 +204,9 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertEqual((rows.get('B3'), rows.get('C3')), (None, None))
         with ZipFile(final['workbook']) as workbook:
             sheet = workbook.read('xl/worksheets/sheet2.xml')
-            self.assertIn(b'NOT(EXACT($F2,$Q2))', sheet)
+            self.assertIn(b'NOT(EXACT($F2,$R2))', sheet)
             self.assertIn(b'ISNUMBER($H2)', sheet)
-            self.assertIn(b'ISNUMBER($R2)', sheet)
+            self.assertIn(b'ISNUMBER($S2)', sheet)
             self.assertIn(b'<hyperlink ref="M2"', sheet)
         root = Path(final['workbook']).parent
         evidence = root / final['files'][0]['evidence']
@@ -486,7 +490,8 @@ class InvoiceWorkflowTest(unittest.TestCase):
             self.assertNotIn('xl/comments1.xml', archive.namelist())
             for index, entry in enumerate(state['files'], 2):
                 self.assertEqual(rows[f'G{index}'], str(int(expected[entry['path']])))
-                self.assertEqual(rows[f'O{index}'], rows[f'G{index}'])
+                self.assertEqual(rows[f'P{index}'], rows[f'G{index}'])
+                self.assertEqual(rows[f'K{index}'], '未审核')
                 self.assertEqual(cells[f'G{index}'].get('t'), 'b')
                 self.assertTrue(rows[controls[f'G{index}']] == rows[f'G{index}'])
                 self.assertTrue(rows[controls[f'A{index}']] == rows[f'A{index}'])
@@ -762,15 +767,16 @@ class InvoiceWorkflowTest(unittest.TestCase):
         initial = preview(Namespace(run=run, parsed=run / 'parsed.json'))
         workbook = initial['workbook']
         rows = self.sheet_values(workbook, 2)
-        self.assertEqual([rows[col + '1'] for col in 'ABCDEFGHIJKLM'],
+        self.assertEqual([rows[col + '1'] for col in 'ABCDEFGHIJKLMN'],
                          ['是否计入', '店铺名称', '商品名称', '记录编号', '来源文件编号', '平台名称', '订单拆分状态',
-                          '实际支付金额', '金额识别状态', '替票状态', '重复标识', '备注', '源文件'])
+                          '实际支付金额', '金额识别状态', '替票状态', '重复标识', '备注', '源文件', '人工审核情况'])
+        self.assertEqual((rows['N2'], rows['N3']), ('未审核', '未审核'))
         self.assertEqual((rows['J2'], rows['J3']), ('需要替票', '需要替票'))
         self.assertEqual((rows['L2'], rows['L3']), (None, None))
         with ZipFile(workbook) as archive:
             styles = ElementTree.fromstring(archive.read('xl/styles.xml'))
             dxfs = styles.find(f'{MAIN_NS}dxfs')
-            for number, visible in [(2, 13), (3, 10)]:
+            for number, visible in [(2, 14), (3, 11)]:
                 doc = ElementTree.fromstring(archive.read(f'xl/worksheets/sheet{number}.xml'))
                 pane = doc.find(f'.//{MAIN_NS}pane')
                 self.assertEqual((pane.get('xSplit'), pane.get('ySplit')), ('1', '1'))
@@ -788,7 +794,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
                 for gray in grays:
                     self.assertEqual(dxfs[int(gray.get('dxfId'))].find(f'.//{MAIN_NS}bgColor').get('rgb'), 'FFEEF0F2')
                 if number == 2:
-                    yellow = next(rule for rule in rules if 'EXACT($J2,$S2)' in rule.findtext(f'{MAIN_NS}formula'))
+                    yellow = next(rule for rule in rules if 'EXACT($J2,$T2)' in rule.findtext(f'{MAIN_NS}formula'))
                     for state, color in [('需要替票', 'FFFCE4D6'), ('待确认', 'FFDDEBF7'), ('无需替票', 'FFE2F0D9')]:
                         rule = next(rule for rule in rules if rule.findtext(f'{MAIN_NS}formula') == f'$J2="{state}"')
                         self.assertEqual(dxfs[int(rule.get('dxfId'))].find(f'.//{MAIN_NS}bgColor').get('rgb'), color)

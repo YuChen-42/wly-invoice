@@ -8,3 +8,4 @@ assets/platform-samples/
 tests/fixtures/private/
 *.tmp
 *.log
+/tests/review-workbench/node_modules/

@@ -6,7 +6,7 @@
 
 | 目录 | 用途和约束 |
 | --- | --- |
-| Skill 目录 | 只读使用 `SKILL.md`、`references/`、`scripts/`、`requirements.txt` 和 `assets/invoice-templates/` 中的脱敏参考模板。 |
+| Skill 目录 | 只读使用 `SKILL.md`、`references/`、`scripts/`、`requirements.txt`、`assets/invoice-templates/` 的脱敏参考模板和 `assets/review-workbench/` 的静态审核工作台。 |
 | 工作目录 | 由 Agent 指定绝对路径的可写目录，用于保存运行状态、JSON、临时文件、Excel 和证据。终端可在其他目录执行命令。工作目录与输入目录互不包含，并位于 Skill 目录之外。 |
 | 输入目录 | 用户提供的发票和截图。只读打开原始文件，保留其内容和位置。扫描前确认输入范围与 Skill 的参考模板目录互不包含，且输入中没有参考样本副本。 |
 
@@ -64,6 +64,7 @@
 - `finish` 校验原件、证据和工作簿后确认本次结果。已生成的业务产物保持原样，用户直接在 Excel 调整统计勾选。
 - `verify` 再次对照扫描清单，核对所有原始输入、逐文件处理结果、四张表的字段、复选框结构、三元下拉框、条件格式、异常 Notes、重复标识和相对链接。较早的三表及四表结果也可按原布局校验。
 - 交付 `发票汇总.xlsx` 和 `证据文件/`。移动结果时保留相对结构。
+- `finish` 和 `verify` 成功后，新版结果会在命令报告中提供 `review_workbench` 本地链接，指向固定模板并提示本次工作簿的路径。使用 Chrome 或 Edge 打开链接，选择本次「发票整理结果」目录授权读取。目录授权不可用时可以分别选择 Excel 和证据文件夹。详见 [审核工作台](../assets/review-workbench/README.md)。
 
 在 WPS 桌面版打开工作簿并点击明细表中的表单复选框。控件关联独立的 Boolean 单元格。明细表保持可筛选、可排序，排序后控件仍属于原记录。
 

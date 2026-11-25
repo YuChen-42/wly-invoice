@@ -25,12 +25,15 @@ INVOICE_SOURCE = '来源匹配键'
 INVOICE_SUMMARY_LAYOUT = 5
 UNCLASSIFIED = ('来源文件编号', '原始文件名', '文件格式', '文件大小', '分类状态', '异常原因', '源文件')
 SHEET_NAMES = ('统计总览', '截图订单明细', '标准发票明细', '待分类文件')
-LAYOUT_VERSION = 6
+MANUAL_LAYOUT = 6
+LAYOUT_VERSION = 7
 INCLUDE = '是否计入'
 REPEAT = '重复标识'
 REMARK = '备注'
 ROW_KEY = '行匹配键'
 CHECKBOX_INDEX = '控件序号'
+REVIEW = '人工审核情况'
+REVIEW_STATES = ('未审核', '核对无误', '修改后确认', '核对完成（存在无法确定项）', '修改后确认（存在无法确定项）')
 SCREEN_VISIBLE = (INCLUDE, *SCREEN_ORDER_NAMES, *SCREEN[:7], REPEAT, REMARK, '源文件')
 INVOICE_VISIBLE = (INCLUDE, *INVOICE[:5], INVOICE_CHECKBOX, REPEAT, REMARK, '源文件')
 SCREEN_BASELINES = {INCLUDE: '初始是否计入', '店铺名称': '初始店铺', '商品名称': '初始商品',
@@ -38,9 +41,9 @@ SCREEN_BASELINES = {INCLUDE: '初始是否计入', '店铺名称': '初始店铺
                     REMARK: '初始备注'}
 INVOICE_BASELINES = {INCLUDE: '初始是否计入', '发票号码': '初始号码', '项目名称': '初始项目',
                      '价税合计（小写）': '初始合计', INVOICE_CHECKBOX: INVOICE_BASELINE, REMARK: '初始备注'}
-SCREEN_HEADERS = (*SCREEN_VISIBLE, *SCREEN_BASELINES.values(), ROW_KEY, CHECKBOX_INDEX,
+SCREEN_HEADERS = (*SCREEN_VISIBLE, REVIEW, *SCREEN_BASELINES.values(), ROW_KEY, CHECKBOX_INDEX,
                   '拆分来源计数', '待识别来源计数')
-INVOICE_HEADERS = (*INVOICE_VISIBLE, *INVOICE_BASELINES.values(), ROW_KEY, CHECKBOX_INDEX)
+INVOICE_HEADERS = (*INVOICE_VISIBLE, REVIEW, *INVOICE_BASELINES.values(), ROW_KEY, CHECKBOX_INDEX)
 EDITABLE = {'screenshot': SCREEN_BASELINES, 'invoice': INVOICE_BASELINES}
 FILE_METRICS = (
     ('unclassified_files', '待分类文件数量'),
@@ -140,6 +143,8 @@ def screenshot_id(entry, index):
 def screenshot_headers(layout_version):
     if layout_version >= LAYOUT_VERSION:
         return SCREEN_HEADERS
+    if layout_version >= MANUAL_LAYOUT:
+        return tuple(header for header in SCREEN_HEADERS if header != REVIEW)
     if layout_version >= 4:
         return SCREEN_ORDER_NAMES + SCREEN
     return SCREEN[:12] + SCREEN_ORDER_NAMES + SCREEN[12:] if layout_version >= 3 else SCREEN
@@ -158,6 +163,8 @@ def invoice_id(entry):
 def invoice_headers(layout_version):
     if layout_version >= LAYOUT_VERSION:
         return INVOICE_HEADERS
+    if layout_version >= MANUAL_LAYOUT:
+        return tuple(header for header in INVOICE_HEADERS if header != REVIEW)
     if layout_version < INVOICE_SUMMARY_LAYOUT:
         return INVOICE
     return (*INVOICE[:5], INVOICE_CHECKBOX, *INVOICE[5:8], '统计计入', *INVOICE[8:12],
@@ -213,7 +220,7 @@ def detail_data(entry, index, order, key, groups):
         data = {INCLUDE: True, '记录编号': invoice_id(entry), '发票号码': entry['number'],
                 '项目名称': '\n'.join(entry['items'] or ()) or None, '价税合计（小写）': number(entry['amount']),
                 INVOICE_CHECKBOX: '替票' in PurePosixPath(entry['path']).name}
-    data.update({REPEAT: repeat_label(entry, groups), REMARK: None, ROW_KEY: key})
+    data.update({REPEAT: repeat_label(entry, groups), REMARK: None, ROW_KEY: key, REVIEW: REVIEW_STATES[0]})
     for field, baseline in EDITABLE[kind].items():
         data[baseline] = data[field]
     edit = entry.get('edits', {}).get(str(index), {})
@@ -333,9 +340,11 @@ def detail_conditions(ws, kind, cols, boxes, width, end, fs):
     for name in boxes:
         col = cols[name]
         condition(col, col, excluded, 'checkbox_excluded', True)
-    condition(0, width - 2, excluded, 'excluded_text', True)
+    evidence = cols['源文件']
+    condition(0, evidence - 1, excluded, 'excluded_text', True)
+    condition(cols[REVIEW], width - 1, excluded, 'excluded_text', True)
     # Keep the evidence link blue and underlined in an excluded row.
-    condition(width - 1, width - 1, excluded, 'excluded', True)
+    condition(evidence, evidence, excluded, 'excluded', True)
     for name in boxes:
         col = cols[name]
         condition(col, col, f'=AND({record}<>"",MOD(ROW(),2)=0)', 'checkbox_band')
@@ -348,6 +357,11 @@ def detail_conditions(ws, kind, cols, boxes, width, end, fs):
             'validate': 'list', 'source': list(STATES), 'ignore_blank': True,
             'error_title': '请选择一个替票状态', 'error_message': '请使用下拉列表中的选项，或留空。',
         })
+    review = cols[REVIEW]
+    ws.data_validation(1, review, end, review, {
+        'validate': 'list', 'source': list(REVIEW_STATES), 'ignore_blank': False,
+        'error_title': '请选择人工审核情况', 'error_message': '请使用下拉列表中的五个选项。',
+    })
 
 
 def detail_notes(ws, row, entry, index, order, data, cols):
@@ -380,12 +394,12 @@ def checkbox_value_column(field):
 
 def business_sheet(ws, files, groups, fs, kind):
     if kind == 'screenshot':
-        headers, widths, table = SCREEN_HEADERS, (12, 28, 44, 17, 16, 16, 18, 17, 18, 15, 22, 33, 34), 'ScreenshotRows'
+        headers, widths, table = SCREEN_HEADERS, (12, 28, 44, 17, 16, 16, 18, 17, 18, 15, 22, 33, 34, 36), 'ScreenshotRows'
         styles = {name: 'items' for name in (*SCREEN_ORDER_NAMES, REMARK)}
         styles['实际支付金额'] = 'money'
         wrap = (*SCREEN_ORDER_NAMES, REMARK)
     else:
-        headers, widths, table = INVOICE_HEADERS, (12, 17, 26, 45, 22, 17, 15, 22, 36, 42), 'InvoiceRows'
+        headers, widths, table = INVOICE_HEADERS, (12, 17, 26, 45, 22, 17, 15, 22, 36, 42, 36), 'InvoiceRows'
         styles = {'项目名称': 'items', '价税合计（小写）': 'money', REMARK: 'items'}
         wrap = ('项目名称', REMARK)
     boxes = checkbox_fields(kind)

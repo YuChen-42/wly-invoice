@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>发票识别核对</title>
+  <link rel="stylesheet" href="assets/styles/workbench.css">
+  <script defer src="assets/vendor/fflate.js"></script>
+  <script defer src="assets/scripts/review.js"></script>
+  <script defer src="assets/scripts/xlsx.js"></script>
+  <script defer src="assets/scripts/storage.js"></script>
+  <script defer src="assets/scripts/files.js"></script>
+  <script defer src="assets/scripts/preview.js"></script>
+  <script defer src="assets/scripts/workbench.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <h1>发票识别核对</h1>
+    <span id="workbook-name" class="filename" title=""></span>
+    <span id="save-status" class="save-status" role="status"></span>
+    <span id="progress" class="progress"></span>
+    <button id="choose-directory" type="button">打开结果目录</button>
+    <button id="choose-workbook" type="button">选择 Excel</button>
+    <button id="choose-evidence" type="button">选择证据文件夹</button>
+    <input id="workbook-input" type="file" accept=".xlsx" hidden>
+    <input id="evidence-input" type="file" webkitdirectory multiple hidden>
+  </header>
+
+  <main id="main">
+    <section id="welcome" class="welcome">
+      <div class="welcome-card">
+        <h2>打开本次整理结果</h2>
+        <p id="welcome-text">选择「发票整理结果」目录，读取其中的发票工作簿和关联证据。</p>
+        <label id="output-hint" hidden>本次生成的工作簿
+          <input id="suggested-workbook" type="text" readonly>
+        </label>
+        <p id="welcome-error" class="error" role="alert" hidden></p>
+        <button id="welcome-open" class="primary" type="button">打开结果目录</button>
+      </div>
+    </section>
+
+    <div id="work-area" class="work-area" hidden>
+      <aside class="sidebar" aria-label="审核记录">
+        <div class="list-controls">
+          <input id="search" type="search" aria-label="搜索记录" placeholder="搜索文件、店铺、商品或发票">
+          <div id="filters" class="filters" aria-label="审核状态筛选">
+            <button data-filter="all" type="button" aria-pressed="true">全部</button>
+            <button data-filter="pending" type="button" aria-pressed="false">待核对</button>
+            <button data-filter="confirmed" type="button" aria-pressed="false">已确认</button>
+          </div>
+        </div>
+        <div id="records" class="record-list"></div>
+      </aside>
+      <section class="review-pane" aria-label="当前记录">
+        <div class="preview">
+          <div class="section-bar">
+            <h2>源文件预览</h2>
+            <span id="preview-name" class="filename"></span>
+            <div id="pages" class="pages" hidden>
+              <button id="previous-page" type="button" aria-label="上一页">上一页</button>
+              <span id="page-number" aria-live="polite"></span>
+              <button id="next-page" type="button" aria-label="下一页">下一页</button>
+            </div>
+          </div>
+          <div id="preview-canvas" class="preview-canvas">
+            <div id="preview-media" class="preview-media" hidden></div>
+            <div id="preview-message" class="preview-message" role="status">选择记录以预览源文件</div>
+          </div>
+        </div>
+        <section class="editor" aria-label="识别数据">
+          <div class="section-bar">
+            <h2>识别数据</h2>
+            <span id="record-id" class="record-id"></span>
+            <span id="record-state" class="badge"></span>
+          </div>
+          <div class="editor-content">
+            <p id="split-warning" class="warning" hidden>这是一条待人工拆分的占位记录。请按源文件核对可确定的字段。</p>
+            <form id="fields" autocomplete="off"></form>
+            <p id="completion" class="completion" hidden></p>
+          </div>
+          <footer class="editor-footer">
+            <p id="action-message" role="status"></p>
+            <div class="actions">
+              <button id="reset" type="button">重置本条</button>
+              <button id="skip" type="button">跳过</button>
+              <button id="confirm" class="primary" type="button">确认并下一条</button>
+              <button id="export" class="primary" type="button" hidden>导出审核完成版 Excel</button>
+            </div>
+          </footer>
+        </section>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="reset-dialog" aria-labelledby="reset-title">
+    <form method="dialog">
+      <h2 id="reset-title">重置本条</h2>
+      <button class="reset-choice" value="undo" autofocus>
+        <strong>撤销本次修改</strong>
+        <small>恢复最近确认的字段、标记和审核状态。首次确认前恢复 AI 原始识别值。</small>
+      </button>
+      <button class="reset-choice" value="original">
+        <strong>恢复 AI 原始识别值</strong>
+        <small>清除无法确定标记，将记录设为未审核。</small>
+      </button>
+      <div class="dialog-actions"><button value="cancel">取消</button></div>
+    </form>
+  </dialog>
+  <dialog id="original-dialog" aria-labelledby="original-title">
+    <form method="dialog">
+      <h2 id="original-title">恢复 AI 原始识别值</h2>
+      <p>本条当前编辑草稿将被丢弃。恢复后仍可通过「撤销本次修改」返回最近确认的结果。</p>
+      <div class="dialog-actions">
+        <button value="cancel" autofocus>取消</button>
+        <button value="restore" class="primary">确认恢复</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="changed-dialog" aria-labelledby="changed-title">
+    <form method="dialog">
+      <h2 id="changed-title">工作簿内容与本地草稿不一致</h2>
+      <p>同名 Excel 的内容指纹已变化。继续可以从当前 Excel 开始审核，原数据集的草稿仍可通过重新导入原文件恢复。</p>
+      <div class="dialog-actions">
+        <button value="cancel" autofocus>取消</button>
+        <button value="start" class="primary">从当前 Excel 开始</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
