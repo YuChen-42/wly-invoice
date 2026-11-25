@@ -2,6 +2,7 @@ import argparse
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
 import hashlib
+from io import BytesIO
 import json
 import os
 from math import isfinite
@@ -19,9 +20,11 @@ from zipfile import BadZipFile, ZipFile
 OUTPUT = '发票整理结果'
 WORKBOOK = '发票汇总.xlsx'
 REVIEW_WORKBENCH = '审核工作台'
+PRELOADED_PAGE = '发票审核.html'
 REVIEW_TEMPLATE = Path(__file__).resolve().parents[1] / 'assets' / 'review-workbench'
 PARSE_KINDS = frozenset({'screenshot', 'invoice'})
 EVIDENCE = {'screenshot': '图片截图', 'invoice': '标准发票', 'unclassified': '待分类'}
+EVIDENCE_DIRECTORY = 'evidence'
 IMAGES = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.tif', '.tiff',
           '.heic', '.heif', '.avif'}
 
@@ -310,17 +313,18 @@ def parse_record(entry, payload):
 
 
 def archive(manifest, staging):
+    directory = manifest['evidence_dir']
     counters = Counter()
     names = Counter(Path(entry['path']).name.casefold()
                     for entry in manifest['files'] if entry.get('kind') == 'invoice')
     for folder in EVIDENCE.values():
-        (staging / '证据文件' / folder).mkdir(parents=True)
+        (staging / directory / folder).mkdir(parents=True)
     for entry in manifest['files']:
         kind = entry.get('kind')
         if kind not in EVIDENCE:
             continue
         name = Path(entry['path']).name
-        folder = Path('证据文件', EVIDENCE[kind])
+        folder = Path(directory, EVIDENCE[kind])
         if kind == 'screenshot':
             platform = re.sub(r'[\x00-\x1f<>:"/\\|?*]', '_', entry['platform'])[:80].rstrip(' .')
             platform = platform or '待识别平台'
@@ -432,10 +436,13 @@ def report(result):
     files, groups = result['files'], result['groups']
     workbook = Path(result['output']) / WORKBOOK
     workbench = workbook.parent / REVIEW_WORKBENCH / 'index.html'
+    preloaded = workbench.with_name(PRELOADED_PAGE)
     review = {}
     if (result['phase'] == 'final' and result.get('layout_version', 1) >= REVIEW_LAYOUT
             and workbench.is_file()):
-        review = {'review_workbench': workbench.as_uri()}
+        review = {'review_workbench': (preloaded if preloaded.is_file() else workbench).as_uri()}
+        if preloaded.is_file():
+            review['review_workbench_import'] = workbench.as_uri()
     return {
         'workbook': str(workbook),
         **review,
@@ -958,7 +965,8 @@ def verify_workbook(workbook, evidence_root, result):
                 if entry.get('original_sha256') and digest(copy) != entry['original_sha256']:
                     raise ValueError(f"{entry['id']} 的证据文件内容与原始扫描清单不符")
             if kind == 'unclassified' and evidence != Path(
-                    '证据文件', EVIDENCE[kind], entry['id'], Path(entry['path']).name).as_posix():
+                    result.get('evidence_dir', '证据文件'), EVIDENCE[kind],
+                    entry['id'], Path(entry['path']).name).as_posix():
                 raise ValueError(f"{entry['id']} 的待分类归档路径有误")
         elif not (entry.get('copy_failed') or entry.get('evidence_failed')
                   or any(issue.startswith(('证据复制失败:', '证据无法验证:')) for issue in entry['issues'])):
@@ -1016,9 +1024,17 @@ def verify_workbook(workbook, evidence_root, result):
                 verify_detail(archive_file, sheet, doc, rows, headers, kind, groups, expected[kind], layout_version)
 
 
-def bundle_review_workbench(output):
+def bundle_review_workbench(output, canonical=None, workbook=None):
     target = output / REVIEW_WORKBENCH
     if target.exists() or target.is_symlink():
+        return
+    if canonical is not None:
+        from review_workbench import render_preloaded_workbench
+
+        # The whole output directory is staged and published together by preview().
+        shutil.copytree(REVIEW_TEMPLATE, target)
+        render_preloaded_workbench(target / 'index.html', target / PRELOADED_PAGE,
+                                   canonical, workbook, output, WORKBOOK)
         return
     with TemporaryDirectory(prefix='.审核工作台-', dir=output) as temp:
         staged = Path(temp) / REVIEW_WORKBENCH
@@ -1027,7 +1043,7 @@ def bundle_review_workbench(output):
 
 
 def preview(args):
-    from workbook import LAYOUT_VERSION, write_workbook
+    from workbook import LAYOUT_VERSION, canonical_data, render_workbook
 
     target = args.run / 'result.json'
     if target.exists():
@@ -1049,11 +1065,14 @@ def preview(args):
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix='.发票预览-', dir=output.parent) as temp:
         staging = Path(temp) / OUTPUT
+        result['evidence_dir'] = EVIDENCE_DIRECTORY
         archive(result, staging)
         result.update(groups=duplicate_groups(files), phase='preview', layout_version=LAYOUT_VERSION)
-        write_workbook(staging / WORKBOOK, result)
-        verify_workbook(staging / WORKBOOK, staging, result)
-        bundle_review_workbench(staging)
+        canonical = canonical_data(result)
+        workbook = render_workbook(canonical, staging)
+        verify_workbook(BytesIO(workbook), staging, result)
+        (staging / WORKBOOK).write_bytes(workbook)
+        bundle_review_workbench(staging, canonical, workbook)
         staging.rename(output)
     save_json(target, result)
     return report(result)

@@ -63,6 +63,7 @@ globalThis.ReviewStorage = (() => {
           }
         });
       }
+      if (!context) return;
       await transaction(["settings"], active => {
         const settings = active.objectStore("settings");
         const source = { ...context, fingerprint };
@@ -116,12 +117,54 @@ globalThis.ReviewStorage = (() => {
       });
     }
 
+    function restoreBackup(fingerprint, selected, snapshots) {
+      return transaction(["datasets", "draft", "confirmed"], active => {
+        const drafts = active.objectStore("draft");
+        const confirmed = active.objectStore("confirmed");
+        for (const [id, { draft, lastConfirmed }] of snapshots) {
+          const key = [fingerprint, id];
+          drafts.put(draft, key);
+          if (lastConfirmed) confirmed.put(lastConfirmed, key);
+          else confirmed.delete(key);
+        }
+        active.objectStore("datasets").put({ schema: SCHEMA, selected }, fingerprint);
+      });
+    }
+
     const saveSelection = (fingerprint, selected) => put("datasets", fingerprint, { schema: SCHEMA, selected });
     const fingerprintForName = name => preference(`fingerprint:${name}`);
     return {
-      preference, setPreference, activate, restore, saveDraft, saveConfirmed, saveSelection, fingerprintForName,
+      preference, setPreference, activate, restore, saveDraft, saveConfirmed, saveSelection, fingerprintForName, restoreBackup,
       hasDataset: async fingerprint => Boolean(await get("datasets", fingerprint)),
     };
+  }
+
+  function readBackup(backup, fingerprint, records) {
+    if (backup?.schema !== SCHEMA || backup.fingerprint !== fingerprint) {
+      throw new Error("备份版本不兼容或与当前工作簿不匹配。");
+    }
+    const invalid = () => { throw new Error("审核草稿备份中的记录或快照无效。"); };
+    if (!Array.isArray(backup.records) || backup.records.length !== records.size
+      || (records.size ? !records.has(backup.selected) : backup.selected !== null)) invalid();
+    const snapshots = new Map();
+    for (const row of backup.records) {
+      const record = records.get(row?.key);
+      if (!record || snapshots.has(row.key)) invalid();
+      const fields = Review.fields[record.kind];
+      const read = (snapshot, allowed) => {
+        if (!allowed.includes(snapshot?.status) || !snapshot.values || !Array.isArray(snapshot.unknown)
+          || new Set(snapshot.unknown).size !== snapshot.unknown.length
+          || !fields.every(({ id }) => Object.hasOwn(snapshot.values, id) && typeof snapshot.values[id] === "string")
+          || !snapshot.unknown.every(id => fields.some(field => field.id === id) && !snapshot.values[id])) invalid();
+        const values = Object.fromEntries(fields.map(({ id }) => [id, snapshot.values[id]]));
+        return Review.snapshot(values, snapshot.unknown, snapshot.status);
+      };
+      snapshots.set(row.key, {
+        draft: read(row.draft, Review.states),
+        lastConfirmed: row.lastConfirmed === null ? null : read(row.lastConfirmed, Review.states.slice(1)),
+      });
+    }
+    return snapshots;
   }
 
   async function fingerprint(bytes) {
@@ -155,5 +198,5 @@ globalThis.ReviewStorage = (() => {
     }
   }
 
-  return { connect, fingerprint, claim, tabFingerprint };
+  return { connect, fingerprint, claim, tabFingerprint, readBackup, schema: SCHEMA };
 })();

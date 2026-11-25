@@ -1,4 +1,8 @@
 # Required for the workbook workflow and XLSX form controls.
 XlsxWriter>=3.2.2,<4
+# Render PDF, TIFF and HEIF evidence for the offline preloaded workbench.
+pypdfium2>=5,<6
+Pillow>=11,<14
+pillow-heif>=1.1,<2
 # Optional when the agent selects pypdf for PDF text extraction.
 pypdf>=6,<7

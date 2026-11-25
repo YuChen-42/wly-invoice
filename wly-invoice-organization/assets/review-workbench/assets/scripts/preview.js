@@ -36,6 +36,7 @@ globalThis.ReviewPreview = (() => {
     let pdfWorker = null;
     let task = null;
     let pdf = null;
+    let rasterPages = null;
     let render = null;
     let frame = null;
     let page = 1;
@@ -65,6 +66,7 @@ globalThis.ReviewPreview = (() => {
         currentWorker?.terminate();
       }
       worker = pdfWorker = task = pdf = null;
+      rasterPages = null;
       view = null;
       media.replaceChildren();
       media.hidden = pages.hidden = true;
@@ -111,6 +113,11 @@ globalThis.ReviewPreview = (() => {
     async function renderPage(keepView = false) {
       const id = generation;
       const renderId = ++renderGeneration;
+      if (rasterPages) {
+        await displayImage(rasterPages[page - 1], filename.textContent, id, renderId);
+        if (id === generation && renderId === renderGeneration) pageControls(rasterPages.length);
+        return;
+      }
       const current = pdf;
       render?.cancel();
       const pdfPage = await current.getPage(page);
@@ -130,10 +137,25 @@ globalThis.ReviewPreview = (() => {
       if (id !== generation || renderId !== renderGeneration) return;
       render = null;
       display(canvas, original.width, original.height, keepView);
-      pages.hidden = current.numPages === 1;
-      pageNumber.textContent = `${page} / ${current.numPages}`;
+      pageControls(current.numPages);
+    }
+
+    function pageControls(count) {
+      pages.hidden = count === 1;
+      pageNumber.textContent = `${page} / ${count}`;
       previous.disabled = page <= 1;
-      next.disabled = page >= current.numPages;
+      next.disabled = page >= count;
+    }
+
+    async function displayImage(source, title, id, renderId = renderGeneration) {
+      const image = new Image();
+      image.alt = title;
+      image.draggable = false;
+      image.src = source;
+      await image.decode();
+      if (id === generation && renderId === renderGeneration) {
+        display(image, image.naturalWidth, image.naturalHeight, false);
+      }
     }
 
     function pageFailed(error, id) {
@@ -158,7 +180,11 @@ globalThis.ReviewPreview = (() => {
       try {
         const file = await readFile();
         if (id !== generation) return;
-        if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) {
+        if (file.pages) {
+          rasterPages = file.pages;
+          page = 1;
+          await renderPage();
+        } else if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) {
           const [, bytes] = await Promise.all([pdfLibraries(), file.arrayBuffer()]);
           if (id !== generation) return;
           workerUrl = URL.createObjectURL(new Blob([globalThis.reviewPdfWorkerSource], { type: "text/javascript" }));
@@ -188,12 +214,7 @@ globalThis.ReviewPreview = (() => {
           await renderPage();
         } else {
           imageUrl = URL.createObjectURL(file);
-          const image = new Image();
-          image.alt = title;
-          image.draggable = false;
-          image.src = imageUrl;
-          await image.decode();
-          if (id === generation) display(image, image.naturalWidth, image.naturalHeight, false);
+          await displayImage(imageUrl, title, id);
         }
       } catch (error) {
         if (id !== generation) return;
@@ -203,7 +224,8 @@ globalThis.ReviewPreview = (() => {
     }
 
     function changePage(offset) {
-      if (!pdf || page + offset < 1 || page + offset > pdf.numPages) return;
+      const count = rasterPages?.length || pdf?.numPages || 0;
+      if (page + offset < 1 || page + offset > count) return;
       page += offset;
       previous.disabled = next.disabled = true;
       const id = generation;

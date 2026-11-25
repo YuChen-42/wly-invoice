@@ -2,6 +2,7 @@ from collections import Counter
 from datetime import datetime
 from decimal import Decimal
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryFile
 from xml.etree import ElementTree
@@ -48,6 +49,10 @@ SCREEN_HEADERS = (*SCREEN_VISIBLE, REVIEW, *SCREEN_BASELINES.values(), ROW_KEY, 
                   '拆分来源计数', '待识别来源计数')
 INVOICE_HEADERS = (*INVOICE_VISIBLE, REVIEW, *INVOICE_BASELINES.values(), ROW_KEY, CHECKBOX_INDEX)
 EDITABLE = {'screenshot': SCREEN_BASELINES, 'invoice': INVOICE_BASELINES}
+REVIEW_FIELDS = {
+    'screenshot': {'merchant': '店铺名称', 'products': '商品名称', 'paid': '实际支付金额'},
+    'invoice': {'number': '发票号码', 'items': '项目名称', 'total': '价税合计（小写）'},
+}
 FILE_METRICS = (
     ('unclassified_files', '待分类文件数量'),
     ('parse_failed_screenshots', '解析失败截图数量'),
@@ -250,6 +255,34 @@ def detail_data(entry, index, order, key, groups):
     return data
 
 
+def canonical_data(result):
+    """Normalize the parsed Skill results once for both renderers."""
+    groups = {group['id']: group for group in result['groups']}
+    records = {kind: [] for kind in REVIEW_FIELDS}
+    sources = {}
+    for entry in result['files']:
+        kind = entry.get('kind')
+        if kind not in records or entry.get('removed'):
+            continue
+        relative = entry.get('evidence', '')
+        source = sources[entry['id']] = {
+            'path': relative,
+            'name': PurePosixPath(relative).name if relative else '证据不可用',
+        }
+        for index, order, key in detail_records(entry):
+            cells = detail_data(entry, index, order, key, groups)
+            # Apply the cell character limit to the shared values before rendering.
+            for header in REVIEW_FIELDS[kind].values():
+                for name in (header, EDITABLE[kind][header]):
+                    if isinstance(cells[name], str):
+                        cells[name] = cells[name][:32767]
+            records[kind].append({
+                'entry': entry, 'index': index, 'order': order, 'cells': cells,
+                'source': source, 'unknown': [],
+            })
+    return {'result': result, 'records': records, 'sources': sources}
+
+
 def detail_sheet(ws, headers, widths, records, table, freeze, fs, formulas, styles):
     ws.hide_gridlines(2)
     ws.freeze_panes(1, freeze)
@@ -290,8 +323,8 @@ def evidence_link_target(evidence):
     return PurePosixPath(evidence).as_posix().translate(FILE_LINK_ESCAPES)
 
 
-def link(ws, row, col, entry, fs):
-    if evidence := entry.get('evidence'):
+def link(ws, row, col, evidence, fs):
+    if evidence:
         relative = PurePosixPath(evidence)
         url = 'external:' + evidence_link_target(evidence)
         ws.write_url(row, col, url, fs['url'], relative.name)
@@ -412,7 +445,7 @@ def checkbox_value_column(field):
     return f'{field}控件值'
 
 
-def business_sheet(ws, files, groups, fs, kind):
+def business_sheet(ws, records, fs, kind):
     if kind == 'screenshot':
         headers, widths, table = SCREEN_HEADERS, (12, 28, 44, 17, 16, 16, 18, 17, 18, 15, 22, 33, 34, 36), 'ScreenshotRows'
         styles = {name: 'items' for name in (*SCREEN_ORDER_NAMES, REMARK)}
@@ -426,8 +459,6 @@ def business_sheet(ws, files, groups, fs, kind):
     styles.update(dict.fromkeys(boxes, 'checkbox'))
     cols = {name: index for index, name in enumerate(headers)}
     formulas = {cols[name]: formula for name, formula in detail_formulas(kind).items()}
-    records = [(entry, index, order, detail_data(entry, index, order, key, groups))
-               for entry in files for index, order, key in detail_records(entry)]
     styles = {cols[name]: style for name, style in styles.items()}
     # These links stay stationary when WPS sorts the table and moves the shapes.
     storage = {field: len(headers) + 1 + index for index, field in enumerate(boxes)}
@@ -442,10 +473,16 @@ def business_sheet(ws, files, groups, fs, kind):
     detail_conditions(ws, kind, cols, boxes, len(widths), max(1, min(len(records) + 1000, 1048575)), fs)
 
     if kind == 'screenshot':
-        splits = Counter(entry['id'] for entry, _, order, _ in records if not order)
-        unknown = Counter(entry['id'] for entry, _, _, data in records if data['平台名称'] == '待识别平台')
+        splits = Counter(record['entry']['id'] for record in records if not record['order'])
+        unknown = Counter(record['entry']['id'] for record in records if record['cells']['平台名称'] == '待识别平台')
 
-    for row, (entry, index, order, data) in enumerate(records, 1):
+    review_columns = {**REVIEW_FIELDS[kind], 'status': REVIEW, 'id': '记录编号'}
+    for row, record in enumerate(records, 1):
+        entry, index, order, data = (record[name] for name in ('entry', 'index', 'order', 'cells'))
+        record['excel'] = {
+            'sheet': ws.name, 'row': row + 1,
+            'cells': {field: xl_rowcol_to_cell(row, cols[header]) for field, header in review_columns.items()},
+        }
         if kind == 'screenshot':
             value = data['实际支付金额']
             initial = data['初始金额']
@@ -479,12 +516,12 @@ def business_sheet(ws, files, groups, fs, kind):
             ws.insert_button(row, col, {'caption': ' ', 'description': f'{address}:{int(data[name])}',
                                          'width': 20, 'height': 17, 'x_offset': round(widths[col] * 3.5 - 7),
                                          'y_offset': 8})
-        link(ws, row, cols['源文件'], entry, fs)
+        link(ws, row, cols['源文件'], record['source']['path'], fs)
         detail_notes(ws, row, entry, index, order, data, cols)
     if not records:
         write_row(ws, 1, [None] * len(headers), formulas,
                   {col: 0 if headers[col].endswith('来源计数') else '' for col in formulas}, styles, fs)
-    return [data for _, _, _, data in records]
+    return [record['cells'] for record in records]
 
 
 def unclassified_sheet(ws, files, fs):
@@ -499,7 +536,7 @@ def unclassified_sheet(ws, files, fs):
         write_row(ws, row, data, {}, {}, styles, fs)
         lines = sum(max(1, (len(line) + 22) // 23) for line in reason.splitlines())
         ws.set_row(row, min(390, max(26, 17 * lines + 4)))
-        link(ws, row, 6, entry, fs)
+        link(ws, row, 6, entry.get('evidence'), fs)
     if not files:
         write_row(ws, 1, [None] * len(UNCLASSIFIED), {}, {}, styles, fs)
 
@@ -751,18 +788,19 @@ def write_checkbox_forms(template, path):
             destination.writestr(member, data)
 
 
-def write_workbook(path, result):
+def render_workbook(canonical, temp_dir):
+    result = canonical['result']
     files = result['files']
-    groups = {group['id']: group for group in result['groups']}
-    with TemporaryFile(dir=Path(path).parent) as template:
+    output = BytesIO()
+    with TemporaryFile(dir=temp_dir) as template:
         with xlsxwriter.Workbook(template, {'strings_to_formulas': False, 'strings_to_urls': False}) as book:
             book.set_calc_mode('auto')
             fs = formats(book)
             summary, screenshot, invoice, unclassified = (book.add_worksheet(name) for name in SHEET_NAMES)
-            orders, invoices = (business_sheet(ws, [entry for entry in files if entry.get('kind') == kind],
-                                              groups, fs, kind)
+            orders, invoices = (business_sheet(ws, canonical['records'][kind], fs, kind)
                                 for ws, kind in ((screenshot, 'screenshot'), (invoice, 'invoice')))
             unclassified_sheet(unclassified, [entry for entry in files if entry.get('kind') == 'unclassified'], fs)
             summary_sheet(summary, result, orders, invoices, fs)
             summary.activate()
-        write_checkbox_forms(template, path)
+        write_checkbox_forms(template, output)
+    return output.getvalue()

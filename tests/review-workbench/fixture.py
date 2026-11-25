@@ -27,7 +27,7 @@ def png():
             + chunk(b'IDAT', zlib.compress(b''.join(rows))) + chunk(b'IEND', b''))
 
 
-def main(root):
+def main(root, with_converted_images=False):
     source = root / 'input'
     source.mkdir(parents=True)
     (source / '00 订单截图.png').write_bytes(png())
@@ -44,6 +44,13 @@ def main(root):
     (source / '02 单页' / name).write_bytes(sample.read_bytes())
     (source / '03 待审核发票' / '不通过回归.pdf').write_bytes(sample.read_bytes())
     (source / '04 待分类.png').write_bytes(png())
+    if with_converted_images:
+        from PIL import Image
+        from pillow_heif import from_pillow
+
+        with Image.new('RGB', (240, 320), '#f3f6fa') as first, Image.new('RGB', (320, 240), '#deebf2') as second:
+            first.save(source / '05 多帧订单.tiff', save_all=True, append_images=[second])
+            from_pillow(first).save(str(source / '06 手机截图.heic'))
 
     run = root / 'run'
     manifest = scan(Namespace(input=source, run=run, output_parent=root / 'output'))
@@ -63,6 +70,11 @@ def main(root):
             is_first = path.startswith('01')
             parsed[ident] = {'number': f'{int(path[:2]) + 1:05d}',
                              'items': ['文具', '办公耗材'], 'amount': '125.30' if is_first else '0.07'}
+        elif path.endswith(('.heic', '.tiff')):
+            classifications[ident] = {'kind': 'screenshot'}
+            parsed[ident] = {'platform': '示例平台', 'orders': [
+                {'amount': '0.09', 'merchant': '示例店铺', 'products': ['商品']},
+            ]}
         else:
             classifications[ident] = {'kind': 'unclassified', 'reason': '测试待分类图片'}
     classification = run / 'classification.json'
@@ -77,4 +89,4 @@ def main(root):
 
 
 if __name__ == '__main__':
-    main(Path(sys.argv[1]).resolve())
+    main(Path(sys.argv[1]).resolve(), '--with-converted-images' in sys.argv[2:])

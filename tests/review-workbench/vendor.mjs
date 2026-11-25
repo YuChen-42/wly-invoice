@@ -7,12 +7,15 @@ import { build } from "esbuild";
 const require = createRequire(import.meta.url);
 const pdf = dirname(require.resolve("pdfjs-dist/package.json"));
 const zip = dirname(require.resolve("fflate/package.json"));
+const jszip = dirname(require.resolve("jszip/package.json"));
 const output = fileURLToPath(new URL(
   "../../wly-invoice-organization/assets/review-workbench/assets/vendor/", import.meta.url));
 
 await mkdir(output, { recursive: true });
 await copyFile(join(zip, "umd/index.js"), join(output, "fflate.js"));
 await copyFile(join(zip, "LICENSE"), join(output, "fflate-LICENSE.txt"));
+await copyFile(join(jszip, "dist/jszip.min.js"), join(output, "jszip.js"));
+await copyFile(join(jszip, "LICENSE.markdown"), join(output, "jszip-LICENSE.txt"));
 await copyFile(join(pdf, "LICENSE"), join(output, "pdfjs-LICENSE.txt"));
 await build({
   entryPoints: [join(pdf, "build/pdf.mjs")],

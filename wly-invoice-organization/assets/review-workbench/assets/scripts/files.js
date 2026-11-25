@@ -3,7 +3,7 @@
 globalThis.ReviewFiles = (() => {
   const defaultName = "发票汇总.xlsx";
   const finishedName = "发票汇总_审核完成";
-  const evidenceDir = "证据文件";
+  const evidenceDirs = ["证据文件", "evidence"];
 
   function safeSegments(path) {
     const segments = path.split("/");
@@ -31,7 +31,7 @@ globalThis.ReviewFiles = (() => {
       // A directory handle exposes its name, not its absolute path. Match the complete
       // evidence subtree beneath that named directory, never the basename alone.
       const root = absolute.lastIndexOf(rootName);
-      if (!rootName || root < 0 || absolute[root + 1] !== evidenceDir || root + 2 >= absolute.length) {
+      if (!rootName || root < 0 || !evidenceDirs.includes(absolute[root + 1]) || root + 2 >= absolute.length) {
         throw new Error("旧绝对链接无法映射到已授权结果目录。");
       }
       return absolute.slice(root + 1);
@@ -47,7 +47,7 @@ globalThis.ReviewFiles = (() => {
       if (!folder || !rest.length || (name && folder !== name)) continue;
       name = folder;
       const path = rest.join("/");
-      paths.set(name === evidenceDir ? `${evidenceDir}/${path}` : path, file);
+      paths.set(evidenceDirs.includes(name) ? `${name}/${path}` : path, file);
     }
     return { name, paths };
   }
@@ -125,16 +125,18 @@ globalThis.ReviewFiles = (() => {
     return navigator.locks ? navigator.locks.request("wly-invoice-review-export", create) : create();
   }
 
-  function download(bytes) {
-    const url = URL.createObjectURL(new Blob([bytes], {
-      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    }));
+  function downloadFile(data, name, type) {
+    const url = URL.createObjectURL(new Blob([data], { type }));
     const link = document.createElement("a");
     link.href = url;
-    link.download = `${finishedName}.xlsx`;
+    link.download = name;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 30_000);
   }
 
-  return { defaultName, evidencePath, readFolder, fileIn, evidence, ensureWrite, write, download };
+  function download(bytes) {
+    downloadFile(bytes, `${finishedName}.xlsx`, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  }
+
+  return { defaultName, safeSegments, evidencePath, readFolder, fileIn, evidence, ensureWrite, write, download, downloadFile };
 })();
