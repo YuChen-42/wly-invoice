@@ -8,7 +8,7 @@ license: MIT
 
 # 发票整理
 
-接收用户指定的一个本地文件夹。普通文件夹的原件保留在原位。任务的 `B` 用于完整整理，`增量补录` 用于追加新记录。共享 Python 环境和结果路径由统一入口确定。
+接收用户指定的一个本地文件夹。普通文件夹的原件保留在原位。任务的 `原始材料` 用于完整整理，`增量补录` 用于追加新记录，主表和审核页面保存在 `整理结果`。共享 Python 环境和结果路径由统一入口确定。
 
 1. 阅读 [运行流程](references/workflow.md) 和 [异常处理](references/exception-rules.md)。从已加载的 `SKILL.md` 定位 `scripts/workspace.py`，传入用户的文件夹。入口返回 `requires_workspace_root` 时，询问用户选择全局根目录，再用 `--workspace-root` 重试。已有完成表且用户明确要求重做完整整理时，使用 `--replace-full`。
 2. 使用入口返回的 `python`、`run` 和文件清单。从清单的 `input` 打开本批候选文件，按[运行流程](references/workflow.md#选择解析工具)选择解析能力。确定每个来源的唯一去向，将分类 JSON 写入运行目录，再执行 `prepare`。增量补录只识别清单里的新增文件。

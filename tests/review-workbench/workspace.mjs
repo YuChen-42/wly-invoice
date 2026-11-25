@@ -56,7 +56,7 @@ function run(mode) {
 let browser;
 try {
   const workbook = run("full");
-  const entry = pathToFileURL(join(root, "本月报销", "B_整理结果", "审核页面", "发票审核.html")).href;
+  const entry = pathToFileURL(join(root, "本月报销", "整理结果", "审核页面", "发票审核.html")).href;
   browser = await chromium.launch({ channel: process.env.WLY_BROWSER || "chrome" });
   const page = await browser.newPage({ offline: true });
   const errors = [];

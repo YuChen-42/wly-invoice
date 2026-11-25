@@ -22,9 +22,10 @@ from invoice import (
 )
 
 
-FULL = 'B'
+FULL = '原始材料'
 INCREMENTAL = '增量补录'
-OUTPUT = 'B_整理结果'
+OUTPUT = '整理结果'
+LAYOUTS = {FULL: OUTPUT, 'B': 'B_整理结果'}
 WORKBOOK = '完成表.xlsx'
 EVIDENCE = '证据文件'
 EVIDENCE_KINDS = {'screenshot': '截图', 'invoice': '发票', 'unclassified': '待分类', 'nonstandard': '截图'}
@@ -54,18 +55,27 @@ def directory(path, *, required=True):
     return path
 
 
-def mode_for(root, source):
+def workspace_for(root, source):
     task = source.parent
-    reserved = source.name.casefold() in {FULL.casefold(), INCREMENTAL.casefold()}
-    if task.parent == root and source.name in (FULL, INCREMENTAL):
-        directory(task / FULL)
+    inputs = LAYOUTS.keys() | {INCREMENTAL}
+    if task.parent == root and source.name in inputs:
+        full = source.name
+        incremental = full == INCREMENTAL
+        if incremental:
+            candidates = [name for name in LAYOUTS if (task / name).is_dir()]
+            if len(candidates) != 1:
+                raise ValueError('无法确定增量补录对应的任务布局，请检查原始材料和结果目录')
+            full = candidates[0]
+        directory(task / full)
         directory(task / INCREMENTAL)
-        directory(task / OUTPUT, required=not (task / RUN / 'previous').is_dir())
-        return 'full' if source.name == FULL else 'incremental'
-    paired = any(name != source.name and (task / name).is_dir() for name in (FULL, INCREMENTAL, OUTPUT))
+        output = directory(task / LAYOUTS[full], required=not (task / RUN / 'previous').is_dir())
+        return ('incremental' if incremental else 'full'), output
+    reserved = source.name.casefold() in {name.casefold() for name in inputs}
+    siblings = inputs | set(LAYOUTS.values())
+    paired = any(name != source.name and (task / name).is_dir() for name in siblings)
     if overlaps(root, source) or (reserved and paired):
         raise ValueError(f'输入目录层级不符合工作区约定，请使用普通外部目录或 {root}/任务/{FULL}、{INCREMENTAL}')
-    return 'initialize'
+    return 'initialize', None
 
 
 def start(args):
@@ -83,7 +93,7 @@ def start(args):
             raise ValueError(f'指定的全局根目录与已保存的配置不一致：{root}')
         if overlaps(root, SKILL) or overlaps(source, SKILL):
             raise ValueError('工作区与输入必须位于 Skill 安装目录之外')
-        mode = mode_for(root, source)
+        mode, output = workspace_for(root, source)
         root.mkdir(parents=True, exist_ok=True)
         python = ensure(root)
         if configured is None:
@@ -92,8 +102,8 @@ def start(args):
         if mode == 'initialize':
             task, failures = initialize(root, source, FULL, INCREMENTAL, OUTPUT)
             source = task / FULL
+            output = task / OUTPUT
             mode = 'full'
-        output = source.parent / OUTPUT
         run = directory(source.parent / RUN, required=False)
         command = [str(python), '-B', str(SKILL / 'scripts' / 'invoice.py'), 'begin',
                    str(source), '--run', str(run), '--mode', mode, '--workspace-root', str(root)]
@@ -140,13 +150,14 @@ def begin_run(args):
     from incremental import Workbook
 
     source, root = args.input.resolve(), args.workspace_root.resolve()
-    if args.mode != mode_for(root, source) or args.run != source.parent / RUN:
+    mode, output = workspace_for(root, source)
+    if args.mode != mode or args.run != source.parent / RUN:
         raise ValueError('输入、运行目录与全局工作区的固定层级不符')
     with exclusive(root / '.venv' / '.invoice-organizer.lock'):
         manifest = args.run / 'manifest.json'
         if manifest.is_file():
             saved = read_json(manifest)
-            if saved['input'] != str(source) or saved['managed']['mode'] != args.mode:
+            if saved['input'] != str(source) or saved['managed']['mode'] != mode or Path(saved['output']) != output:
                 raise ValueError(f'本任务已有待完成的整理：{saved["input"]}')
             phase = ('commit' if (args.run / 'result.json').is_file() else
                      'parse' if (args.run / 'prepared.json').is_file() else 'classify')
@@ -160,7 +171,6 @@ def begin_run(args):
             if failures:
                 args.run.mkdir()
                 save_json(copy_report, failures)
-        output = source.parent / OUTPUT
         old = main_hash(output)
         if args.mode == 'full':
             if old and not args.replace_full:
@@ -385,7 +395,8 @@ def commit_run(args):
     source = Path(manifest['input'])
     output = Path(manifest['output'])
     root = source.parent.parent
-    if source.parent / RUN != run or source.parent / OUTPUT != output:
+    mode, expected_output = workspace_for(root, source)
+    if source.parent / RUN != run or expected_output != output or manifest['managed']['mode'] != mode:
         raise ValueError('本次运行目录与任务路径不符')
     with exclusive(root / '.venv' / '.invoice-organizer.lock'):
         staging = run / 'staged'

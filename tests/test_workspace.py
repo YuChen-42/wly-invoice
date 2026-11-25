@@ -16,7 +16,7 @@ from invoice import digest, prepare, read_ofd, save_json
 from review_workbench import read_preloaded
 from workspace import (
     EVIDENCE, FULL, INCREMENTAL, OUTPUT, PROCESSED, REVIEW, RUN, WORKBOOK,
-    begin_run, commit_run, mode_for,
+    begin_run, commit_run, workspace_for,
 )
 
 
@@ -138,9 +138,35 @@ class ManagedWorkspaceTest(unittest.TestCase):
         self.assertTrue((saved / EVIDENCE / '待分类' / 'SRC-001' / '唯一.png').is_file())
         unrelated = self.root.parent / '杂项' / FULL
         unrelated.mkdir(parents=True)
-        self.assertEqual(mode_for(self.root, unrelated), 'initialize')
+        self.assertEqual(workspace_for(self.root, unrelated), ('initialize', None))
         with self.assertRaisesRegex(ValueError, '约定'):
-            mode_for(self.root.parent / '错误根目录', self.source)
+            workspace_for(self.root.parent / '错误根目录', self.source)
+
+    def test_legacy_folder_names_keep_using_existing_result(self):
+        self.source = self.source.rename(self.task / 'B')
+        self.output = self.output.rename(self.task / 'B_整理结果')
+        self.image(self.source / '第一张.png')
+        self.assertEqual(Path(self.begin()['output']), self.output)
+        first = commit_run(self.parse({
+            'SRC-001': {'number': '101', 'items': ['材料'], 'amount': 20},
+        }, {'SRC-001': {'kind': 'invoice'}}))
+        master = self.output / WORKBOOK
+        self.assertEqual(Path(first['workbook']), master)
+
+        self.image(self.incoming / '第二张.png')
+        manifest = self.begin('incremental')
+        self.assertEqual(Path(manifest['output']), self.output)
+        identity = manifest['files'][0]['id']
+        result = commit_run(self.parse({
+            identity: {'number': '102', 'items': ['材料'], 'amount': 30},
+        }, {identity: {'kind': 'invoice'}}))
+        self.assertEqual(Path(result['workbook']), master)
+        self.assertEqual(len(Workbook(master.read_bytes()).sheets['invoice'].records), 2)
+        self.assertFalse((self.task / '整理结果').exists())
+
+        (self.task / '原始材料').mkdir()
+        with self.assertRaisesRegex(ValueError, '无法确定增量补录'):
+            self.begin('incremental')
 
     def test_ofd_page_text_order(self):
         path = self.source / '测试.ofd'
