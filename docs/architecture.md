@@ -8,6 +8,16 @@
 
 本文定义 wly-invoice 的 Skill 组织方式、模块职责、执行流程和隐私边界。业务行为以 requirements.md 为准，Excel 表格以 excel-design.md 为准。本文不限定具体编程语言、OCR/PDF 解析技术或模型选择；这些由本地 Agent 在实现阶段研究和选择。
 
+统一入口、共享环境、固定结果路径与增量补录的当前约定见 [工作区与入口](../wly-invoice-organization/references/workflow.md#工作区与入口)。下文的旧版独立批次命令仍可使用。
+
+| 模块 | 脚本与职责 |
+| --- | --- |
+| Workspace | `workspace.py` 管理根目录配置、入口判断与路径推导，也协调提交和安全发布。 |
+| Environment | `environment.py` 初始化、验证和复用根目录下的 `.venv`。 |
+| Initialization | `initialization.py` 创建任务目录并校验原件副本。 |
+| Full Processing | `invoice.py` 扫描、分类、校验、归档证据及生成完整结果。 |
+| Incremental Processing | `incremental.py` 根据已有的完成表验证并追加明细，复用识别结果及工作簿生成规则。 |
+
 ## 1. 核心架构决策
 
 ### 1.1 独立的 Skill 目录

@@ -19,15 +19,17 @@ async function PreloadedDataAdapter(payload, workbook) {
   const check = condition => {
     if (!condition) throw new Error("预载审核数据不完整或版本不兼容。");
   };
-  check(payload?.schema === 1 && payload.workbookName === ReviewFiles.defaultName
+  check(payload?.schema === 1 && [ReviewFiles.defaultName, "完成表.xlsx"].includes(payload.workbookName)
     && Array.isArray(payload.records) && payload.sources && /^[a-f0-9]{64}$/.test(payload.datasetId));
+  const previousDatasets = payload.previousDatasets ?? [];
+  check(Array.isArray(previousDatasets) && previousDatasets.every(id => /^[a-f0-9]{64}$/.test(id)));
   const bytes = (Uint8Array.fromBase64?.(workbook) ??
     Uint8Array.from(atob(workbook), character => character.charCodeAt(0))).buffer;
   const fingerprint = await ReviewStorage.fingerprint(bytes);
   if (fingerprint !== payload.datasetId) throw new Error("内嵌 XLSX 与本次预载数据集不匹配。");
 
   function localResource(path) {
-    check(typeof path === "string" && /^(evidence|preview)\//.test(path));
+    check(typeof path === "string" && /^(evidence|preview|证据文件|审核页面\/preview)\//.test(path));
     const segments = ReviewFiles.safeSegments(path);
     check(segments.every(segment => !segment.includes("\\")));
     return new URL("../" + segments.map(encodeURIComponent).join("/"), location.href).href;
@@ -65,7 +67,7 @@ async function PreloadedDataAdapter(payload, workbook) {
       displayName: sourceFile.name }, original, values, unknown, status);
   });
   return {
-    bytes, records, fingerprint,
+    bytes, records, fingerprint, previousDatasets,
     context: { name: payload.workbookName },
     readEvidence: async (record, folder) => {
       const asset = assets.get(record.sourceId);

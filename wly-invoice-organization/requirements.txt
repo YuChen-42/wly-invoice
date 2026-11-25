@@ -4,5 +4,7 @@ XlsxWriter>=3.2.2,<4
 pypdfium2>=5,<6
 Pillow>=11,<14
 pillow-heif>=1.1,<2
-# Optional when the agent selects pypdf for PDF text extraction.
+# Preserve existing OOXML namespaces, extensions and forms during incremental updates.
+lxml>=5,<7
+# Extract the PDF text layer locally.
 pypdf>=6,<7

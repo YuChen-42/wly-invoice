@@ -583,7 +583,7 @@ def unclassified_sheet(ws, files, fs):
     for row, entry in enumerate(files, 1):
         reason = '\n'.join(entry['issues'])
         name = Path(entry['path']).name
-        data = (entry['id'], name, 'PDF' if entry['ext'] == '.pdf' else '图片', entry.get('size'),
+        data = (entry['id'], name, entry['ext'][1:].upper() if entry['ext'] in ('.pdf', '.ofd') else '图片', entry.get('size'),
                 '待人工分类', reason[:32767], None)
         write_row(ws, row, data, {}, {}, styles, fs)
         lines = sum(max(1, (len(line) + 22) // 23) for line in reason.splitlines())
@@ -647,7 +647,7 @@ def summary_sheet(ws, result, orders, invoices, fs):
     for col, width in enumerate((38, 38, 38, 38, 44, 96, 36, 96, 16, 16, 32, 96,
                                  38, 38, 38, 38, 44, 96)):
         ws.set_column_pixels(col, col, width)
-    ws.set_column('S:AA', 12, None, {'hidden': True})
+    ws.set_column('S:AB' if result.get('managed') else 'S:AA', 12, None, {'hidden': True})
     ws.set_default_row(19)
     for row, height in [(1, 8), (2, 34), (4, 8), (6, 31), (7, 10), (10, 36), (11, 11),
                         (20, 11), (25, 11), (36, 9)]:
@@ -809,6 +809,8 @@ def summary_sheet(ws, result, orders, invoices, fs):
             ws.write_string(row, 21, entry['id'])
         for col, flag in enumerate(file_flags(entry), 22):
             ws.write_number(row, col, int(flag))
+        if result.get('managed') and entry.get('sha256'):
+            ws.write_string(row, 27, f'{entry["id"]}:{entry["sha256"]}')
     metric(31, file_panel, '归档或输入异常文件数', f'=COUNTA($V$1:$V${last_file})',
            sum(not entry.get('evidence') for entry in files))
     counts = file_counts(files)
@@ -873,6 +875,9 @@ def render_workbook(canonical, temp_dir):
     with TemporaryFile(dir=temp_dir) as template:
         with xlsxwriter.Workbook(template, {'strings_to_formulas': False, 'strings_to_urls': False}) as book:
             book.set_calc_mode('auto')
+            if managed := result.get('managed'):
+                # Identical inputs in independent tasks must start separate browser review datasets.
+                book.set_custom_property('InvoiceOrganizerRun', managed['batch'])
             fs = formats(book)
             summary, screenshot, invoice, unclassified = (book.add_worksheet(name) for name in SHEET_NAMES[:4])
             orders, invoices = (business_sheet(ws, canonical['records'][kind], fs, kind, layout_version, business_layout)

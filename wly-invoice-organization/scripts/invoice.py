@@ -82,17 +82,20 @@ def input_file(source, entry):
     return path
 
 
-def scan(args):
+def scan(args, *, managed=None):
     source = args.input.resolve(strict=True)
     if not source.is_dir():
         raise ValueError('输入必须是目录')
     state = args.run.resolve()
-    parent = args.output_parent or Path.cwd() / 'output' / state.name
-    output = parent.resolve() / OUTPUT
+    if managed:
+        output = Path(managed['output'])
+    else:
+        parent = args.output_parent or Path.cwd() / 'output' / state.name
+        output = parent.resolve() / OUTPUT
     if (state.is_relative_to(source) or output.is_relative_to(source)
             or state.is_relative_to(output) or output.is_relative_to(state)):
         raise ValueError('输入、运行状态和结果目录须各自独立')
-    if state.exists() or state.is_symlink() or output.exists() or output.is_symlink():
+    if not managed and (state.exists() or state.is_symlink() or output.exists() or output.is_symlink()):
         raise ValueError('运行目录或结果目录已存在，请使用新的运行目录或输出父目录')
 
     def collect(folder):
@@ -103,6 +106,8 @@ def scan(args):
             return
         for path in entries:
             relative = path.relative_to(source).as_posix()
+            if managed and managed['mode'] == 'incremental' and relative == managed['processed']:
+                continue
             try:
                 if is_redirect(path):
                     yield {'path': relative, 'issue': '符号链接或重解析点，未跟随'}
@@ -113,7 +118,7 @@ def scan(args):
                     info = path.stat()
                     entry = {'path': relative, 'ext': ext, 'size': info.st_size,
                              'mtime_ns': info.st_mtime_ns}
-                    if not path.is_file() or ext not in IMAGES | {'.pdf'}:
+                    if not path.is_file() or ext not in IMAGES | ({'.pdf', '.ofd'} if managed else {'.pdf'}):
                         entry['issue'] = '不支持的文件类型'
                         entry['unsupported'] = True
                     if path.is_file():
@@ -126,10 +131,13 @@ def scan(args):
                 yield {'path': relative, 'issue': str(error)}
 
     files = list(collect(source))
-    for index, entry in enumerate(files, 1):
+    for index, entry in enumerate(files, managed.get('next_source', 1) if managed else 1):
         entry.update(id=f'SRC-{index:03}', candidate='issue' not in entry)
     manifest = {'input': str(source), 'output': str(output), 'files': files}
-    state.mkdir(parents=True, exist_ok=False)
+    if managed:
+        manifest['managed'] = managed
+    else:
+        state.mkdir(parents=True, exist_ok=False)
     save_json(state / 'manifest.json', manifest)
     return manifest
 
@@ -339,20 +347,23 @@ def parse_record(entry, payload):
 
 def archive(manifest, staging):
     directory = manifest['evidence_dir']
+    evidence_kinds = manifest.get('evidence_kinds', EVIDENCE)
+    folders = {folder for kind, folder in evidence_kinds.items() if kind != 'nonstandard' or
+               any(entry.get('kind') == kind for entry in manifest['files'])}
+    for folder in folders:
+        (staging / directory / folder).mkdir(parents=True, exist_ok=True)
     counters = Counter()
     names = Counter(Path(entry['path']).name.casefold()
                     for entry in manifest['files'] if entry.get('kind') == 'invoice')
-    for kind, folder in EVIDENCE.items():
-        if kind == 'nonstandard' and not any(entry.get('kind') == kind for entry in manifest['files']):
-            continue
-        (staging / directory / folder).mkdir(parents=True)
     for entry in manifest['files']:
         kind = entry.get('kind')
         if kind not in EVIDENCE:
             continue
         name = Path(entry['path']).name
-        folder = Path(directory, EVIDENCE[kind])
-        if kind == 'screenshot':
+        folder = Path(directory, evidence_kinds[kind])
+        if 'managed' in manifest:
+            folder /= entry['id']
+        elif kind == 'screenshot':
             platform = re.sub(r'[\x00-\x1f<>:"/\\|?*]', '_', entry['platform'])[:80].rstrip(' .')
             platform = platform or '待识别平台'
             counters[platform.casefold()] += 1
@@ -465,8 +476,8 @@ def report(result):
     from workbook import file_counts, has_review_columns, is_business_layout
 
     files, groups = result['files'], result['groups']
-    workbook = Path(result['output']) / WORKBOOK
-    workbench = workbook.parent / REVIEW_WORKBENCH / 'index.html'
+    workbook = Path(result['output']) / result.get('workbook_name', WORKBOOK)
+    workbench = workbook.parent / result.get('review_directory', REVIEW_WORKBENCH) / 'index.html'
     preloaded = workbench.with_name(PRELOADED_PAGE)
     review = {}
     business_layout = is_business_layout(result)
@@ -910,7 +921,7 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, la
         if kind == 'unclassified':
             if (row.get('E') != '待人工分类' or row.get('F') != '\n'.join(entry['issues'])[:32767]
                     or row.get('B') != Path(entry['path']).name
-                    or row.get('C') != ('PDF' if entry['ext'] == '.pdf' else '图片')
+                    or row.get('C') != (entry['ext'][1:].upper() if entry['ext'] in ('.pdf', '.ofd') else '图片')
                     or row.get('D') != (str(entry['size']) if entry.get('size') is not None else None)):
                 raise ValueError(f'{record_id} 的待分类记录不完整')
             continue
@@ -1017,8 +1028,8 @@ def verify_workbook(workbook, evidence_root, result):
                 copies.add(copy)
                 if entry.get('original_sha256') and digest(copy) != entry['original_sha256']:
                     raise ValueError(f"{entry['id']} 的证据文件内容与原始扫描清单不符")
-            if kind in ('nonstandard', 'unclassified') and evidence != Path(
-                    result.get('evidence_dir', '证据文件'), EVIDENCE[kind],
+            if (kind in ('nonstandard', 'unclassified') or result.get('managed')) and evidence != Path(
+                    result.get('evidence_dir', '证据文件'), result.get('evidence_kinds', EVIDENCE)[kind],
                     entry['id'], Path(entry['path']).name).as_posix():
                 raise ValueError(f"{entry['id']} 的证据归档路径有误")
         elif not (entry.get('copy_failed') or entry.get('evidence_failed')
@@ -1090,8 +1101,9 @@ def publish_directory(staged, target):
     staged.rename(target)
 
 
-def bundle_review_workbench(output, canonical=None, workbook=None):
-    target = output / REVIEW_WORKBENCH
+def bundle_review_workbench(output, canonical=None, workbook=None, *, directory=REVIEW_WORKBENCH,
+                            workbook_name=WORKBOOK, previous=None, evidence_root=None):
+    target = output / directory
     if target.exists() or target.is_symlink():
         return
     if canonical is not None:
@@ -1100,12 +1112,26 @@ def bundle_review_workbench(output, canonical=None, workbook=None):
         # The whole output directory is staged and published together by preview().
         shutil.copytree(REVIEW_TEMPLATE, target)
         render_preloaded_workbench(target / 'index.html', target / PRELOADED_PAGE,
-                                   canonical, workbook, output, WORKBOOK)
+                                   canonical, workbook, output, workbook_name, previous=previous,
+                                   evidence_root=evidence_root)
         return
     with TemporaryDirectory(prefix='.审核工作台-', dir=output) as temp:
         staged = Path(temp) / REVIEW_WORKBENCH
         shutil.copytree(REVIEW_TEMPLATE, staged)
         publish_directory(staged, target)
+
+
+def parse_batch(args, result, next_nonstandard_record=1):
+    files = result['files']
+    payload = checked_mapping(args.parsed, {row['id'] for row in files if row.get('kind') in PARSE_KINDS})
+    for entry in files:
+        entry['issues'] = [entry[key] for key in ('issue', 'integrity_issue') if key in entry]
+        if entry.get('kind') in PARSE_KINDS:
+            parse_record(entry, payload)
+        if entry.get('kind') == 'nonstandard':
+            entry['first_record'] = next_nonstandard_record
+            next_nonstandard_record += row_count(entry)
+    return next_nonstandard_record
 
 
 def preview(args):
@@ -1118,17 +1144,8 @@ def preview(args):
     output = Path(result['output'])
     if output.exists() or output.is_symlink():
         raise ValueError('结果目录已存在')
+    next_nonstandard_record = parse_batch(args, result)
     files = result['files']
-    payload = checked_mapping(args.parsed, {row['id'] for row in files if row.get('kind') in PARSE_KINDS})
-    next_nonstandard_record = 1
-    for entry in files:
-        entry['issues'] = [entry[key] for key in ('issue', 'integrity_issue') if key in entry]
-        if entry.get('kind') in PARSE_KINDS:
-            parse_record(entry, payload)
-        if entry.get('kind') == 'nonstandard':
-            entry['first_record'] = next_nonstandard_record
-            next_nonstandard_record += row_count(entry)
-
     review_compatible = getattr(args, 'review_compatible', False)
     if review_compatible and next_nonstandard_record > 1:
         raise ValueError('四表审核兼容模式无法容纳非标准图片记录。请使用默认五表模式生成工作簿及审核工作台。')
@@ -1179,7 +1196,7 @@ def verify_sources(manifest, result):
         raise ValueError('本次扫描清单缺少处理结果或存在重复来源编号')
     integrity_errors = []
     business_layout = is_business_layout(result)
-    next_nonstandard_record = 1
+    next_nonstandard_record = result.get('managed', {}).get('next_nonstandard', 1)
     for original in manifest['files']:
         record = files[original['id']]
         name = original['path']
@@ -1269,27 +1286,126 @@ def verify(args):
     return report(result)
 
 
+def begin(args):
+    from workspace import begin_run
+
+    return begin_run(args)
+
+
+def commit(args):
+    from workspace import commit_run
+
+    return commit_run(args)
+
+
+def read_ofd(path, image_dir=None):
+    """Read the text layer and optionally extract referenced page bitmaps."""
+    def resolve(owner, relative):
+        from posixpath import dirname, join, normpath
+
+        name = normpath(relative.lstrip('/') if relative.startswith('/') else join(dirname(owner), relative))
+        if name.startswith('../') or name == '..' or '\\' in name:
+            raise ValueError('OFD 文档内的路径无效')
+        return name
+
+    def read(archive, name):
+        if archive.getinfo(name).file_size > 32 * 1024 ** 2:
+            raise ValueError(f'OFD 部件过大：{name}')
+        return archive.read(name)
+
+    def parse(archive, name):
+        return ElementTree.fromstring(read(archive, name))
+
+    def resources(archive, owner, document, tag):
+        media = {}
+        for reference in document.iterfind(f'.//{{*}}{tag}'):
+            if not reference.text:
+                continue
+            path = resolve(owner, reference.text.strip())
+            resource = parse(archive, path)
+            base = resource.get('BaseLoc', '').strip('/')
+            for image in resource.iterfind('.//{*}MultiMedia'):
+                filename = image.findtext('{*}MediaFile', '').strip()
+                if image.get('Type') == 'Image' and image.get('ID') and filename:
+                    media[image.get('ID')] = resolve(path, f'{base}/{filename}' if base else filename)
+        return media
+
+    def bitmaps(archive, page, media, index):
+        from PIL import Image, ImageOps
+
+        output = []
+        for image in page.iterfind('.//{*}ImageObject'):
+            name = media.get(image.get('ResourceID'))
+            if not name:
+                continue
+            destination = image_dir / f'第{index}页_图{len(output) + 1}.png'
+            image_dir.mkdir(parents=True, exist_ok=True)
+            with Image.open(BytesIO(read(archive, name))) as original:
+                with ImageOps.exif_transpose(original) as raster:
+                    raster.thumbnail((4096, 4096))
+                    with destination.open('xb') as stream:
+                        raster.save(stream, format='PNG')
+            output.append(str(destination))
+        return output
+
+    pages, images = [], []
+    with ZipFile(path) as archive:
+        for document in parse(archive, 'OFD.xml').findall('.//{*}DocRoot'):
+            name = resolve('OFD.xml', document.text.strip())
+            doc = parse(archive, name)
+            media = {}
+            if image_dir is not None:
+                for tag in ('PublicRes', 'DocumentRes'):
+                    media.update(resources(archive, name, doc, tag))
+            for page in doc.findall('.//{*}Pages/{*}Page'):
+                page_path = resolve(name, page.attrib['BaseLoc'])
+                content = parse(archive, page_path)
+                pages.append('\n'.join(''.join(item.itertext()) for item in content.iterfind('.//{*}TextCode')))
+                if image_dir is not None:
+                    page_media = media | resources(archive, page_path, content, 'PageRes')
+                    images.append(bitmaps(archive, content, page_media, len(pages)))
+    if not any(text.strip() for text in pages) and not any(images):
+        raise ValueError('OFD 没有可读取的页面文字或位图。可用 --images-to 提取位图，或使用 OFD 阅读器查看票面')
+    return {'pages': pages, **({'images': images} if image_dir is not None else {})}
+
+
+def ofd_text(args):
+    return read_ofd(args.input, args.images_to)
+
+
 def main():
     sys.stdout.reconfigure(encoding='utf-8')
     sys.stderr.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description='本地发票整理')
     subcommands = parser.add_subparsers(required=True)
-    for action in (scan, prepare, preview, finish, verify):
-        command = subcommands.add_parser(action.__name__)
-        command.add_argument('--run', type=Path, required=True)
+    for action in (scan, prepare, preview, finish, verify, begin, commit, ofd_text):
+        command = subcommands.add_parser(action.__name__.replace('_', '-'))
+        if action is not ofd_text:
+            command.add_argument('--run', type=Path, required=True)
         command.set_defaults(action=action)
-        if action is scan:
+        if action in (scan, begin, ofd_text):
             command.add_argument('input', type=Path)
+        if action is ofd_text:
+            command.add_argument('--images-to', type=Path, help='从页面提取嵌入位图到本次运行的空目录')
+        if action is scan:
             command.add_argument('--output-parent', type=Path)
+        elif action is begin:
+            command.add_argument('--mode', choices=('full', 'incremental'), required=True)
+            command.add_argument('--workspace-root', type=Path, required=True)
+            command.add_argument('--replace-full', action='store_true')
+            command.add_argument('--restart', action='store_true')
         elif action is prepare:
             command.add_argument('--classification', type=Path, required=True)
+        elif action is commit:
+            command.add_argument('--parsed', type=Path, required=True)
         elif action is preview:
             command.add_argument('--parsed', type=Path, required=True)
             command.add_argument('--previous-workbook', type=Path, help='重跑时继承上一份工作簿的人工修改、备注和 Notes')
             command.add_argument('--review-compatible', action='store_true',
                                  help='生成现有 HTML 审核工作台支持的四表工作簿（仅适用于无非标准图片记录的批次）')
     args = parser.parse_args()
-    args.run = args.run.resolve()
+    if hasattr(args, 'run'):
+        args.run = args.run.resolve()
     try:
         print(json.dumps(args.action(args), ensure_ascii=False, indent=2))
     except (OSError, ValueError, KeyError, TypeError, IndexError, ImportError, BadZipFile, ElementTree.ParseError) as error:

@@ -3,7 +3,7 @@
   "type": "module",
   "scripts": {
     "vendor": "node vendor.mjs",
-    "test": "node browser.mjs && node preloaded.mjs",
+    "test": "node browser.mjs && node preloaded.mjs && node workspace.mjs",
     "test:preloaded": "node preloaded.mjs"
   },
   "devDependencies": {

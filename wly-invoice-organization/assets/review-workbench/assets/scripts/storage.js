@@ -54,12 +54,38 @@ globalThis.ReviewStorage = (() => {
       // Existing datasets only update their source context and retain their independently stored snapshots.
       const existing = await get("datasets", fingerprint);
       if (!existing) {
-        await transaction(["datasets", "original", "confirmed"], active => {
-          active.objectStore("datasets").add({ schema: SCHEMA, selected: null }, fingerprint);
-          for (const record of book.records) {
+        const prior = [];
+        for (const id of book.previousDatasets ?? []) {
+          if (id === fingerprint) continue;
+          const dataset = await get("datasets", id);
+          if (dataset?.schema === SCHEMA) prior.push([id, dataset]);
+        }
+        const inherited = await Promise.all(book.records.map(async record => {
+          const equal = (left, right) => Review.fields[record.kind].every(({ id }) => left[id] === right[id]);
+          for (const [id] of prior) {
+            const key = [id, record.key];
+            const original = await get("original", key);
+            if (!original || !equal(original, record.original)) continue;
+            const base = original.__base;
+            if (base && (base.status !== record.draft.status || !equal(base.values, record.draft.values))) return {};
+            if (!base && record.draft.status !== Review.pending) return {};
+            const [draft, confirmed] = await Promise.all([get("draft", key), get("confirmed", key)]);
+            if (draft || confirmed) return { draft, confirmed };
+          }
+          return {};
+        }));
+        const keys = new Set(book.records.map(record => record.key));
+        const selected = prior.find(([, item]) => keys.has(item.selected))?.[1].selected ?? null;
+        await transaction(["datasets", "original", "confirmed", "draft"], active => {
+          active.objectStore("datasets").add({ schema: SCHEMA, selected }, fingerprint);
+          for (const [index, record] of book.records.entries()) {
             const key = [fingerprint, record.key];
-            active.objectStore("original").add(record.original, key);
-            if (record.lastConfirmed) active.objectStore("confirmed").add(record.lastConfirmed, key);
+            const { draft, confirmed } = inherited[index];
+            active.objectStore("original").add({ ...record.original, __base: record.draft }, key);
+            if (draft) active.objectStore("draft").add(draft, key);
+            if (confirmed || record.lastConfirmed) {
+              active.objectStore("confirmed").add(confirmed || record.lastConfirmed, key);
+            }
           }
         });
       }

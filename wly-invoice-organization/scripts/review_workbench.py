@@ -4,6 +4,7 @@ from base64 import b64encode
 from hashlib import sha256
 import json
 from pathlib import PurePosixPath
+import re
 
 from workbook import EDITABLE, REVIEW, REVIEW_FIELDS, evidence_link_target
 
@@ -70,16 +71,45 @@ def image_previews(source, folder):
     return {'pages': pages}
 
 
-def review_payload(canonical, workbook, output, workbook_name):
-    for source_id, source in canonical['sources'].items():
+def read_preloaded(path):
+    if not path.is_file():
+        return {}
+    with path.open(encoding='utf-8') as stream:
+        slot = '<script id="preloaded-review" type="application/json">'
+        for line in stream:
+            if slot in line:
+                return json.loads(line.split(slot, 1)[1].split('</script>', 1)[0])
+    return {}
+
+
+def review_payload(canonical, workbook, output, workbook_name, *, previous=None, evidence_root=None,
+                   preview_directory='preview'):
+    sources = {}
+    previous = previous or {}
+    prior_sources = previous.get('sources', {})
+    for source_id, data in canonical['sources'].items():
+        source = sources[source_id] = dict(data)
         path = source['path']
         suffix = PurePosixPath(path).suffix.lower()
+        asset = output / path
+        if evidence_root is not None and not asset.is_file():
+            asset = evidence_root / path
+        preview_folder = output / preview_directory / source_id
+        prior = prior_sources.get(source_id, {})
+        prior_pages = prior.get('pages') or []
         if not path:
             resource = {'error': '此记录没有可用的证据文件。'}
-        elif suffix == '.pdf':
-            resource = pdf_previews(output / path, output / 'preview' / source_id)
-        elif suffix in IMAGE_CONVERSIONS:
-            resource = image_previews(output / path, output / 'preview' / source_id)
+        elif (evidence_root is not None and prior.get('path') == path and prior_pages
+              and all(PurePosixPath(page).parts[:-1] == (*PurePosixPath(preview_directory).parts, source_id)
+                      and (evidence_root / page).is_file() for page in prior_pages)):
+            resource = {'pages': prior_pages}
+        elif suffix == '.pdf' or suffix in IMAGE_CONVERSIONS:
+            convert = pdf_previews if suffix == '.pdf' else image_previews
+            resource = convert(asset, preview_folder)
+            if 'pages' in resource:
+                resource['pages'] = [preview_directory + page[len('preview'):] for page in resource['pages']]
+        elif suffix == '.ofd':
+            resource = {'error': '请通过 Excel 源文件链接打开 OFD 原件。'}
         else:
             resource = {'pages': [path]}
         source.update(resource)
@@ -103,20 +133,28 @@ def review_payload(canonical, workbook, output, workbook_name):
                 'unknown': record['unknown'],
                 'excel': record['excel'],
             })
+    dataset = sha256(workbook).hexdigest()
+    predecessors = [previous.get('datasetId'), *previous.get('previousDatasets', [])]
     return {
         'schema': 1,
-        'datasetId': sha256(workbook).hexdigest(),
+        'datasetId': dataset,
+        **({'previousDatasets': list(dict.fromkeys(value for value in predecessors
+              if isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value) and value != dataset))}
+           if previous else {}),
         'workbookName': workbook_name,
         'records': records,
-        'sources': canonical['sources'],
+        'sources': sources,
     }
 
 
-def render_preloaded_workbench(template, destination, canonical, workbook, output, workbook_name):
+def render_preloaded_workbench(template, destination, canonical, workbook, output, workbook_name, *,
+                              previous=None, evidence_root=None):
     html = template.read_text(encoding='utf-8')
     if html.count(PAYLOAD_SLOT) != 1 or html.count(WORKBOOK_SLOT) != 1:
         raise ValueError('审核工作台模板缺少唯一的数据注入位置')
-    payload = review_payload(canonical, workbook, output, workbook_name)
+    preview_directory = f'{destination.parent.name}/preview' if workbook_name == '完成表.xlsx' else 'preview'
+    payload = review_payload(canonical, workbook, output, workbook_name, previous=previous,
+                             evidence_root=evidence_root, preview_directory=preview_directory)
     # Prevent source text such as </script> from closing the JSON container.
     data = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(',', ':')).replace('<', '\\u003c')
     xlsx = b64encode(workbook).decode('ascii')
