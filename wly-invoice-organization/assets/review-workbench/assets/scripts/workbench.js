@@ -280,7 +280,7 @@
         if (flag.checked) input.value = "";
         saveEdit(record, field, input.value, flag.checked, input, flag, marker);
       });
-      row.append(label, input, unknown, original);
+      row.append(label, unknown, input, original);
       form.append(row);
     }
   }

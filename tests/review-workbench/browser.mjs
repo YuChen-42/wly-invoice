@@ -246,7 +246,7 @@ try {
   for (const [selector, property, expected] of [
     [".group-toggle", "height", 40], [".record-detail", "fontSize", 14], [".editor h2", "fontSize", 16],
     [".field-label", "fontSize", 15], ["#field-paid", "fontSize", 16], [".original", "fontSize", 13],
-    ["#skip", "height", 38], ["#reject", "height", 38], ["#confirm", "height", 42], ["#export", "height", 42],
+    ["#export", "height", 42],
     [".editor-content", "paddingLeft", 18],
   ]) assert.equal(await size(selector, property), expected, selector);
   await page.locator("#preview-media img").waitFor();
@@ -265,6 +265,52 @@ try {
   assert.notEqual(await pickerId(otherResult), initialPickerId);
   await otherResult.close();
   const box = selector => page.locator(selector).boundingBox();
+  async function assertActionRow() {
+    const layout = await page.locator(".actions").evaluate(row => {
+      const edges = row.getBoundingClientRect();
+      return [...row.children].map(button => {
+        const { width, height, left, right, top } = button.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(button);
+        const text = range.getBoundingClientRect();
+        return { width, height, top, left: left - edges.left, right: edges.right - right,
+          wholeLabel: range.getClientRects().length === 1 && text.left >= left && text.right <= right,
+          font: getComputedStyle(button).fontSize };
+      });
+    });
+    assert.equal(layout[0].left, 0);
+    assert.equal(layout.at(-1).right, 0);
+    for (const [index, button] of layout.entries()) {
+      assert.equal(button.height, 48);
+      assert.equal(button.font, "14px");
+      assert.equal(button.top, layout[0].top);
+      assert.ok(Math.abs(button.width - layout[0].width) < 0.05);
+      assert.ok(button.wholeLabel);
+      if (index) assert.equal(button.left - layout[index - 1].left - layout[index - 1].width, 8);
+    }
+  }
+  const orderFields = { merchant: 48, products: 120, paid: 40 };
+  const invoiceFields = { number: 48, items: 120, total: 40 };
+  async function assertFieldRows(fields) {
+    const form = await box("#fields");
+    for (const [id, height] of Object.entries(fields)) {
+      const row = `.field:has(#field-${id})`;
+      const input = await box(`#field-${id}`);
+      const label = await box(`${row} .field-label`);
+      const flag = await box(`${row} .unknown`);
+      const checkbox = await box(`${row} .unknown input`);
+      const original = await box(`${row} .original`);
+      assert.equal(input.x, form.x);
+      assert.equal(input.width, form.width);
+      assert.equal(input.height, height);
+      assert.equal(label.x, input.x);
+      assert.equal(checkbox.x - (label.x + label.width), 16);
+      assert.ok(flag.x + flag.width < input.x + input.width);
+      assert.ok(label.y < flag.y + flag.height && flag.y < label.y + label.height);
+      assert.ok(input.y > flag.y + flag.height);
+      assert.ok(original.y > input.y + input.height);
+    }
+  }
   const geometry = async () => ({ sidebar: await box(".sidebar"), preview: await box(".preview"), editor: await box(".editor") });
   const viewport = page.locator("#preview-canvas");
   const media = page.locator("#preview-media");
@@ -284,12 +330,16 @@ try {
   await textIs("#record-type", "截图订单");
   assert.equal(await page.locator(".record-title").first().getAttribute("title"), "示例店铺");
   assert.equal(await page.locator(".record-detail").first().getAttribute("title"), "笔记本\n办公用品");
+  await assertFieldRows(orderFields);
+  await assertActionRow();
 
   await page.setViewportSize({ width: 1370, height: 780 });
   const minimum = await geometry();
   assert.equal(minimum.preview.width, 620);
   assert.equal(minimum.editor.width, 500);
   assert.equal(minimum.preview.y, minimum.editor.y);
+  await assertFieldRows(orderFields);
+  await assertActionRow();
   await page.setViewportSize({ width: 1369, height: 780 });
   const stacked = await geometry();
   assert.equal(stacked.sidebar.width, 250);
@@ -299,6 +349,7 @@ try {
   await page.setViewportSize({ width: 960, height: 475 });
   const narrow = await geometry();
   const footer = await box(".editor-footer");
+  const editorHeader = await box(".editor .section-bar");
   const topbar = await box(".topbar");
   const narrowExport = await box("#export");
   assert.ok(narrow.editor.width >= 500);
@@ -315,7 +366,12 @@ try {
   await scrollOver(".editor-content", 140);
   assert.equal(await scroll(viewport), 0);
   assert.equal(await scroll(page.locator("#records")), 0);
+  assert.deepEqual(await box(".editor .section-bar"), editorHeader);
   assert.deepEqual(await box(".editor-footer"), footer);
+  await assertActionRow();
+  await page.locator(".editor-content").evaluate(node => { node.scrollTop = node.scrollHeight; });
+  const lastOriginal = await page.locator(".original").last().boundingBox();
+  assert.ok(lastOriginal.y + lastOriginal.height < footer.y);
   for (const selector of ["#reset", "#skip", "#reject", "#confirm"]) {
     const action = await box(selector);
     assert.ok(action.y + action.height <= 475 && action.x + action.width <= 960);
@@ -324,10 +380,11 @@ try {
   assert.equal(await scroll(viewport), 0);
   assert.deepEqual(await box(".topbar"), topbar);
   await scrollOver("#records", -130);
-  await scrollOver(".editor-content", -400);
+  await scrollOver(".editor-content", -1000);
   await page.setViewportSize({ width: 960, height: 340 });
   const shortFooter = await box(".editor-footer");
   assert.equal(shortFooter.y + shortFooter.height, 340);
+  await assertActionRow();
   assert.ok(await noVerticalPageScroll());
   await page.setViewportSize({ width: 700, height: 480 });
   assert.equal((await geometry()).editor.width, 500);
@@ -375,6 +432,7 @@ try {
   assert.notEqual(zoomed.y, panned.y);
   assert.equal(zoomed.width, panned.width);
   await go("IMG-001-02");
+  await assertFieldRows(orderFields);
   assert.deepEqual(await previewState(), panned);
   assert.deepEqual(await geometry(), desktop);
   assert.equal(await field("paid").inputValue(), "");
@@ -405,10 +463,17 @@ try {
   console.log("通过：分组、搜索、同源预览、图像缩放与平移、固定编辑面板");
 
   await field("merchant").fill("尚未确认的改动");
+  const longProducts = Array.from({ length: 12 }, (_, index) => `商品 ${index + 1}`).join("\n");
+  await field("products").fill(longProducts);
+  await field("products").evaluate(node => { node.scrollTop = node.scrollHeight; });
+  assert.equal(await size("#field-products", "height"), 120);
+  assert.ok(await scroll(field("products")) > 0);
+  assert.equal(await field("products").inputValue(), longProducts);
   await saved();
   await reset("undo");
   await textIs("#action-message", "已撤销");
   assert.equal(await field("merchant").inputValue(), "示例店铺");
+  assert.equal(await field("products").inputValue(), "笔记本\n办公用品");
   await field("paid").fill("0.10");
   await abortNextConclusion();
   await page.locator("#confirm").click();
@@ -422,7 +487,8 @@ try {
   await confirm("IMG-001-02", "核对无误");
   await page.locator("#confirm").click();
   await textIs("#action-message", "请填写");
-  await flags().last().check();
+  await page.locator(".unknown").last().click({ position: { x: 30, y: 12 } });
+  assert.ok(await flags().last().isChecked());
   await saved();
   await field("paid").fill("0");
   assert.equal(await flags().last().isChecked(), false);
@@ -454,6 +520,21 @@ try {
   assert.deepEqual(await previewState(), fittedPdf);
   assert.deepEqual(await geometry(), desktop);
   assert.equal(await field("number").inputValue(), "00002");
+  await assertFieldRows(invoiceFields);
+  const originalInvoiceItems = await field("items").inputValue();
+  assert.match(originalInvoiceItems, /^文具\n办公耗材\n货号/);
+  const itemBaseline = page.locator(".field:has(#field-items) .original");
+  const originalLayout = await itemBaseline.evaluate(node => ({
+    content: node.firstChild.textContent, width: node.clientWidth, scrollWidth: node.scrollWidth,
+    height: node.clientHeight, scrollHeight: node.scrollHeight, lineHeight: parseFloat(getComputedStyle(node).lineHeight),
+  }));
+  assert.equal(originalLayout.content, `AI 原始值：${originalInvoiceItems}`);
+  assert.equal(originalLayout.width, originalLayout.scrollWidth);
+  assert.equal(originalLayout.height, originalLayout.scrollHeight);
+  assert.ok(originalLayout.height > originalInvoiceItems.split("\n").length * originalLayout.lineHeight);
+  await field("items").evaluate(node => { node.scrollTop = node.scrollHeight; });
+  assert.equal(await size("#field-items", "height"), 120);
+  assert.ok(await scroll(field("items")) > 0);
   await go("IMG-001-02");
   assert.equal(await state(), "未审核");
   assert.ok(await flags().last().isChecked());
@@ -477,8 +558,23 @@ try {
   await page.locator("#search").clear();
   await field("number").fill("000007");
   await field("items").fill("清单甲\n清单乙 _x0041_");
-  await flags().last().check();
+  assert.equal(await size("#field-items", "height"), 120);
+  const additionalItems = Array.from({ length: 5 }, (_, index) => `人工核对项目 ${index + 1}`);
+  const editedItems = ["清单甲", "清单乙 _x0041_", ...additionalItems].join("\n");
+  await field("items").fill(editedItems);
+  assert.equal(await size("#field-items", "height"), 120);
+  await saved();
+  await page.reload();
+  await textIs("#record-id", "INV-002");
+  assert.equal(await field("items").inputValue(), editedItems);
+  assert.equal(await size("#field-items", "height"), 120);
+  assert.equal(await itemBaseline.evaluate(node => node.firstChild.textContent), originalLayout.content);
+  await chooseFolder();
+  await page.locator(".unknown").last().click({ position: { x: 30, y: 12 } });
+  assert.ok(await flags().last().isChecked());
   await confirm("INV-003", "修改后确认（存在无法确定项）");
+  await assertFieldRows(invoiceFields);
+  console.log("通过：固定高度全宽字段、多行内部滚动、复选框文字切换、切换记录及多行草稿恢复");
   await page.locator("#search").fill("00004");
   await go("INV-004");
   await page.locator("#search").clear();
@@ -618,7 +714,8 @@ try {
   ]);
   assert.equal(parts.meta, "hidden");
   assert.equal(parts.ai.number, "00002");
-  assert.equal(parts.current.values.items, "清单甲\n清单乙 _x0041_");
+  assert.equal(parts.current.values.items, editedItems);
+  assert.equal(parts.ai.items, originalInvoiceItems);
   assert.deepEqual(parts.current.unknown, ["total"]);
   assert.deepEqual(parts.statuses, [
     "核对无误", "核对完成（存在无法确定项）", "修改后确认（存在无法确定项）", "修改后确认", "审核不通过",
@@ -643,6 +740,7 @@ try {
   await page.locator("#search").fill("000007");
   await go("INV-002");
   assert.equal(await field("number").inputValue(), "000007");
+  assert.equal(await field("items").inputValue(), editedItems);
   assert.ok(await flags().last().isChecked());
   await textIs("#preview-message", "请先选择");
   await chooseFolder();

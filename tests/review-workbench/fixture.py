@@ -69,8 +69,11 @@ def main(root, business_review=False):
         elif path.endswith('.pdf'):
             classifications[ident] = {'kind': 'invoice'}
             is_first = path.startswith('01')
+            items = ['文具', '办公耗材']
+            if is_first:
+                items.extend(['货号' + 'AB1234' * 15, *[f'采购明细第 {index} 项' for index in range(1, 9)]])
             parsed[ident] = {'number': f'{int(path[:2]) + 1:05d}',
-                             'items': ['文具', '办公耗材'], 'amount': '125.30' if is_first else '0.07'}
+                             'items': items, 'amount': '125.30' if is_first else '0.07'}
         elif path.endswith(('.heic', '.tiff')):
             nonstandard = path.endswith('.tiff')
             classifications[ident] = {'kind': 'nonstandard' if nonstandard else 'screenshot'}
