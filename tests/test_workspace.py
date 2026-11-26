@@ -12,13 +12,13 @@ from PIL import Image
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wly-invoice-organization' / 'scripts'))
-from invoice import MAIN_NS, digest, prepare, read_ofd, save_json
+from invoice import MAIN_NS, digest, prepare, read_json, read_ofd, save_json
 from invoice_data import SNAPSHOT, read_snapshot
 from review_workbench import read_preloaded
 from workbook_history import Workbook
 from workspace import (
     EVIDENCE, FULL, INCREMENTAL, INCREMENTAL_RUN, OUTPUT, PROCESSED, REVIEW, RUN, WORKBOOK,
-    begin_run, commit_run, workspace_for,
+    begin_run, commit_run, start, workspace_for,
 )
 
 
@@ -51,11 +51,11 @@ class ManagedWorkspaceTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         Image.new('RGB', (32, 32), color=(20, 80, 150)).save(path)
 
-    def begin(self, mode='full', *, replace=False):
+    def begin(self, mode='full', *, replace=False, restart=False):
         self.run = self.task / (RUN if mode == 'full' else INCREMENTAL_RUN)
         return begin_run(argparse.Namespace(input=self.source if mode == 'full' else self.incoming,
                                             run=self.run, mode=mode, workspace_root=self.root,
-                                            replace_full=replace))
+                                            replace_full=replace, restart=restart))
 
     def parse(self, data, kinds):
         classification = self.run / 'classification.json'
@@ -64,6 +64,79 @@ class ManagedWorkspaceTest(unittest.TestCase):
         prepare(argparse.Namespace(run=self.run, classification=classification))
         save_json(parsed, data)
         return argparse.Namespace(run=self.run, parsed=parsed)
+
+    def test_full_entry_resumes_each_stage_and_retries_verified_commit(self):
+        self.image(self.source / '票.png')
+        args = argparse.Namespace(input=self.source, workspace_root=self.root, replace_full=False, restart=False)
+        with patch('workspace.config_path', return_value=self.root / 'config.json'), \
+                patch('workspace.ensure', return_value=Path(sys.executable)):
+            first = start(args)
+            self.assertEqual(first['stage'], 'classify')
+            self.assertEqual(first['managed']['mode'], 'full')
+            self.assertEqual([entry['path'] for entry in first['files']], ['票.png'])
+            self.assertEqual(start(args), first)
+
+            prepared = self.parse({'SRC-001': {'number': '00101', 'items': ['纸张'], 'amount': '20'}},
+                                  {'SRC-001': {'kind': 'invoice'}})
+            self.assertEqual(start(args), {**first, 'stage': 'parse'})
+
+            with patch('workspace.publish_full', side_effect=OSError('injected publication failure')):
+                with self.assertRaisesRegex(OSError, 'injected publication failure'):
+                    commit_run(prepared)
+            staged = self.run / 'staged'
+            protected = (self.run / 'manifest.json', self.run / 'result.json', staged / WORKBOOK, staged / SNAPSHOT)
+            before = {path: digest(path) for path in protected}
+            self.assertFalse((self.output / WORKBOOK).exists())
+            self.assertEqual(start(args), {**first, 'stage': 'commit'})
+            args.restart = True
+            with self.assertRaisesRegex(ValueError, '暂存结果已验证'):
+                start(args)
+            self.assertEqual({path: digest(path) for path in protected}, before)
+
+        result = commit_run(prepared)
+        self.assertEqual(digest(Path(result['workbook'])), before[staged / WORKBOOK])
+        self.assertEqual(digest(Path(result['snapshot'])), before[staged / SNAPSHOT])
+        self.assertFalse(self.run.exists())
+
+    def test_full_resume_rejects_mismatched_manifest(self):
+        self.image(self.source / '票.png')
+        self.begin()
+        path = self.run / 'manifest.json'
+        saved = read_json(path)
+        invalid = {
+            'input': {**saved, 'input': str(self.incoming)},
+            'output': {**saved, 'output': str(self.task / '其他结果')},
+            'mode': {**saved, 'managed': {**saved['managed'], 'mode': 'incremental'}},
+        }
+        for field, manifest in invalid.items():
+            save_json(path, manifest)
+            for restart in (False, True):
+                with self.subTest(field=field, restart=restart):
+                    with self.assertRaisesRegex(ValueError, '本任务已有待完成的整理'):
+                        self.begin(restart=restart)
+                    self.assertEqual(read_json(path), manifest)
+
+    def test_full_restart_rescans_unverified_classify_and_parse_stages(self):
+        self.image(self.source / 'first.png')
+        manifest = self.begin()
+        copy_report = self.run / 'copy_failures.json'
+        failures = [{'source': 'unreadable.png', 'reason': 'injected copy failure'}]
+        save_json(copy_report, failures)
+
+        for phase, name in (('classify', 'second.png'), ('parse', 'third.png')):
+            with self.subTest(phase=phase):
+                if phase == 'parse':
+                    self.parse({}, {entry['id']: {'kind': 'screenshot'} for entry in manifest['files']})
+                self.assertEqual(self.begin()['stage'], phase)
+                self.image(self.source / name)
+                rescanned = self.begin(restart=True)
+                self.assertEqual(rescanned['stage'], 'classify')
+                self.assertEqual({entry['path'] for entry in rescanned['files']},
+                                 {entry['path'] for entry in manifest['files']} | {name})
+                manifest = rescanned
+                self.assertEqual(read_json(copy_report), failures)
+                for file in ('classification.json', 'prepared.json', 'parsed.json'):
+                    self.assertFalse((self.run / file).exists())
 
     def test_append_keeps_history_and_only_archives_successful_inputs(self):
         original = self.source / '第一张.png'
@@ -394,7 +467,7 @@ class ManagedWorkspaceTest(unittest.TestCase):
         self.assertEqual(self.begin('incremental')['stage'], 'commit')
         result = commit_run(args)
         self.assertTrue(Path(result['workbook']).is_file())
-        self.assertTrue((self.task / RUN / 'manifest.json').is_file())
+        self.assertEqual(self.begin(), full)
 
     def test_unchanged_failed_inputs_are_not_recognized_in_later_batches(self):
         self.complete_with_invoice()
