@@ -166,7 +166,7 @@ def begin_full(args, source, output):
     manifest = args.run / 'manifest.json'
     if manifest.is_file():
         saved = read_json(manifest)
-        if saved['input'] != str(source) or saved['managed']['mode'] != mode or Path(saved['output']) != output:
+        if saved['input'] != str(source) or saved['managed']['mode'] != 'full' or Path(saved['output']) != output:
             raise ValueError(f'本任务已有待完成的整理：{saved["input"]}')
         phase = ('commit' if (args.run / 'result.json').is_file() else
                  'parse' if (args.run / 'prepared.json').is_file() else 'classify')
