@@ -6,10 +6,11 @@ from zipfile import BadZipFile, ZipFile
 from xml.etree import ElementTree
 
 from business import BUSINESS_TYPE, IMAGE_KINDS
-from invoice import digest, row_count, safe_evidence, sheet_notes, sheet_relationships, verify_groups
+from invoice import digest, duplicate_groups, row_count, safe_evidence, sheet_notes, sheet_relationships, verify_groups
 from invoice_data import SNAPSHOT, read_snapshot
 from workbook import (
-    BUSINESS_REVIEW_LAYOUT, EDITABLE, REPEAT, ROW_KEY, canonical_data, file_flags,
+    BATCH_NUMBER, BUSINESS_REVIEW_LAYOUT, DUPLICATE_ISSUE, EDITABLE, INCLUDE, RECORD_GROUP,
+    RECORD_LAYOUT, REPEAT, ROW_KEY, UNKNOWN_BATCH, canonical_data, file_flags,
 )
 from workbook_history import Workbook
 
@@ -29,6 +30,8 @@ def validate_history(book, result, output):
                     or old['evidence'] != record['source']['path']):
                 raise ValueError(f'完成表记录 {identifier} 的来源与历史快照不符')
             immutable = [ROW_KEY, *EDITABLE[kind].values()]
+            if result['layout_version'] >= RECORD_LAYOUT:
+                immutable += [BATCH_NUMBER, RECORD_GROUP, DUPLICATE_ISSUE]
             if kind in IMAGE_KINDS:
                 immutable += ['来源文件编号', '订单拆分状态']
             for field in immutable:
@@ -87,6 +90,38 @@ def recover_history(book, workbook, output, full_input, evidence_dir, evidence_k
     records = book.source_records(output)
     remarks = recover_issue_notes(book, workbook)
     sources, image_rows = {}, defaultdict(list)
+    current = BATCH_NUMBER in book.sheets['invoice'].columns
+    record_groups = {}
+
+    def recover_record(entry, position, cells):
+        if not current:
+            return
+        batch = cells[BATCH_NUMBER]
+        match = re.fullmatch(r'第([1-9]\d*)批', batch or '')
+        if not match and batch != UNKNOWN_BATCH:
+            raise ValueError('历史完成表的录入批次无效')
+        if match:
+            number = int(match[1])
+            if entry.setdefault('batch_number', number) != number:
+                raise ValueError(f"{entry['id']} 的录入批次不一致")
+        include = cells[EDITABLE[entry['kind']][INCLUDE]] == '1'
+        group, issue = cells[RECORD_GROUP], cells[DUPLICATE_ISSUE]
+        overrides = entry.setdefault('record_duplicates', {})
+        if group or issue:
+            item = overrides[str(position)] = {'include': include}
+            if issue:
+                item['issue'] = issue
+            if group:
+                item['group'] = group
+                record = record_groups.setdefault(group, {'id': group, 'members': [], 'sources': [],
+                    'kind': 'invoice' if entry['kind'] == 'invoice' else 'screenshot', 'conflict_reasons': []})
+                record['members'].append(cells['记录编号'])
+                record['sources'].append(entry['id'])
+        elif include != (entry['kind'] != 'nonstandard'):
+            entry.setdefault('edits', {})[str(position)] = {
+                'values': {INCLUDE: include}, 'baselines': {INCLUDE: include},
+            }
+
     for kind, rows in records.items():
         fields = EDITABLE[kind]
         for record in rows:
@@ -101,12 +136,14 @@ def recover_history(book, workbook, output, full_input, evidence_dir, evidence_k
             for note in remarks.get(identifier, []):
                 entry['issues'].extend(line for line in note.splitlines()
                                        if line and not line.startswith('来源文件编号 '))
-            if match := re.fullmatch(r'重复(?:组|冲突) (DUP-\d+)', cells.get(REPEAT) or ''):
-                entry['group'] = match[1]
+            if not current:
+                if match := re.fullmatch(r'重复(?:组|冲突) (DUP-\d+)', cells.get(REPEAT) or ''):
+                    entry['group'] = match[1]
             if kind == 'invoice':
                 entry.update(number=cells[fields['发票号码']], items=(cells[fields['项目名称']] or '').split('\n') or None,
                              amount=cells[fields['价税合计（小写）']], business_type=cells[fields[BUSINESS_TYPE]])
                 entry['identities'] = [[identifier, cells[ROW_KEY]]]
+                recover_record(entry, 1, cells)
             else:
                 match = re.fullmatch(r'(?:IMG-\d+-|NSR-)(\d+)', identifier)
                 if match is None:
@@ -116,8 +153,9 @@ def recover_history(book, workbook, output, full_input, evidence_dir, evidence_k
         entry = sources[identity]
         fields = EDITABLE[entry['kind']]
         orders = []
-        for _, record in sorted(rows, key=lambda row: row[0]):
+        for position, (_, record) in enumerate(sorted(rows, key=lambda row: row[0]), 1):
             cells = record['cells']
+            recover_record(entry, position, cells)
             entry.setdefault('platform', cells[fields['平台名称']])
             entry.setdefault('business_type', cells[fields[BUSINESS_TYPE]])
             if entry['platform'] != cells[fields['平台名称']]:
@@ -166,8 +204,17 @@ def recover_history(book, workbook, output, full_input, evidence_dir, evidence_k
                 order['amount'] = str(order['amount'])
         if entry.get('amount') is not None:
             entry['amount'] = str(entry['amount'])
-    return {'input': str(full_input), 'layout_version': BUSINESS_REVIEW_LAYOUT, 'files': files,
-            'groups': recovered_groups(files), 'evidence_dir': evidence_dir, 'evidence_kinds': evidence_kinds}
+    result = {'input': str(full_input), 'layout_version': BUSINESS_REVIEW_LAYOUT, 'files': files,
+              'groups': recovered_groups(files), 'evidence_dir': evidence_dir, 'evidence_kinds': evidence_kinds}
+    if current:
+        for record in record_groups.values():
+            record['sources'] = [sources[source]['path'] for source in record['sources']]
+            record['record_count'] = len(record['members'])
+        result.update(layout_version=RECORD_LAYOUT, groups=duplicate_groups(files),
+                      last_batch=max((entry.get('batch_number', 0) for entry in files), default=0),
+                      last_record_group=max((int(group[4:]) for group in record_groups), default=0),
+                      record_groups=list(record_groups.values()))
+    return result
 
 
 def load_history(workbook, output, full_input, evidence_dir, evidence_kinds):

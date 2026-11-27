@@ -35,8 +35,16 @@ REVIEW_LAYOUT = 7
 REVIEW_V1_2_LAYOUT = 8
 BUSINESS_LAYOUT = 9
 BUSINESS_REVIEW_LAYOUT = 10
+RECORD_LAYOUT = 11
 INCLUDE = '是否计入'
 REPEAT = '重复标识'
+BATCH_NUMBER = '录入批次'
+UNKNOWN_BATCH = '历史批次未知'
+RECORD_GROUP = '重复记录组'
+DUPLICATE_ISSUE = '重复核验'
+GROUP_HEADER_ROW = 41
+GROUP_NONE = '全部不计入'
+GROUP_HISTORY = '保留历史计入'
 REMARK = '备注'
 ROW_KEY = '行匹配键'
 CHECKBOX_INDEX = '控件序号'
@@ -115,6 +123,7 @@ def formats(book):
         'conflict': book.add_format({'bg_color': RED}),
         'excluded': book.add_format({'bg_color': GRAY}),
         'excluded_text': book.add_format({'bg_color': GRAY, 'font_color': '#546577'}),
+        'group_inclusion': book.add_format({'font_color': BLUE}),
         **{f'checkbox_{name}': book.add_format({'bg_color': color, 'font_color': color})
            for name, color in [('edit', YELLOW), ('excluded', GRAY), ('band', BAND)]},
         'review': make(bg_color='#FFF1CC'),
@@ -201,7 +210,9 @@ def manual_headers(headers, visible, baselines, layout_version, business_layout)
     width = len(visible)
     review = (REVIEW,) if has_review_columns(layout_version, business_layout) else ()
     if business_layout:
-        return (*visible, *review, *headers[width:])
+        record_fields = (BATCH_NUMBER, DUPLICATE_ISSUE) if layout_version >= RECORD_LAYOUT else ()
+        hidden = (RECORD_GROUP,) if record_fields else ()
+        return (*visible, *review, *record_fields, *headers[width:], *hidden)
     return (*[header for header in visible if header != BUSINESS_TYPE], *review,
             *[header for header in headers[width:] if header != baselines[BUSINESS_TYPE]])
 
@@ -292,6 +303,19 @@ def detail_data(entry, index, order, key, groups):
         remark = None
     data.update({REPEAT: repeat_label(entry, groups), REMARK: remark, BUSINESS_TYPE: classification,
                  ROW_KEY: key, REVIEW: REVIEW_STATES[0]})
+    if 'record_duplicates' in entry:
+        duplicate = entry['record_duplicates'].get(str(index), {})
+        group = duplicate.get('group')
+        batch = entry.get('batch_number')
+        issue = duplicate.get('issue')
+        data.update({
+            BATCH_NUMBER: f'第{batch}批' if batch else UNKNOWN_BATCH,
+            RECORD_GROUP: group,
+            DUPLICATE_ISSUE: issue,
+            REPEAT: f'重复组 {group}' if group else '待核实' if issue else (
+                '待判断' if data[REPEAT] == '待判断' else '非重复'),
+        })
+        data[INCLUDE] = duplicate.get('include', data[INCLUDE])
     for field, baseline in EDITABLE[kind].items():
         data[baseline] = data[field]
     edit = entry.get('edits', {}).get(str(index), {})
@@ -330,6 +354,39 @@ def canonical_data(result):
                 'source': source, 'unknown': edit.get('unknown', []),
             })
     return {'result': result, 'records': records, 'sources': sources}
+
+
+def group_choices(canonical):
+    records = {record['cells']['记录编号']: record['cells']
+               for sheet in canonical['records'].values() for record in sheet}
+    choices = []
+    for group in canonical['result'].get('record_groups', ()):
+        members = group['members']
+        included = [identifier for identifier in members if records[identifier][INCLUDE]]
+        selection = GROUP_HISTORY if len(included) > 1 else included[0] if included else GROUP_NONE
+        choices.append((group['id'], members, selection))
+    return choices
+
+
+def write_group_choices(ws, choices, fs):
+    if not choices:
+        return
+    header = GROUP_HEADER_ROW - 1
+    ws.merge_range(header - 2, 0, header - 2, 17,
+                   '重复记录的计入由本区统一控制。选择一个记录编号，或选择「全部不计入」。', fs['hint'])
+    ws.write_row(header, 0, ['重复记录组', '计入记录'], fs['header'])
+    offset = 0
+    for row, (identifier, members, selection) in enumerate(choices, header + 1):
+        ws.write_string(row, 0, identifier, fs['text'])
+        ws.write_string(row, 1, selection, fs['text'])
+        options = [GROUP_NONE, *members]
+        ws.write_column(offset, 29, options)
+        ws.data_validation(row, 1, row, 1, {
+            'validate': 'list', 'source': f'=$AD${offset + 1}:$AD${offset + len(options)}',
+            'ignore_blank': False, 'error_title': '请选择组内记录', 'error_message': '请选择一个记录编号或全部不计入。',
+        })
+        offset += len(options)
+    ws.set_column('AD:AD', None, None, {'hidden': True})
 
 
 def detail_sheet(ws, headers, widths, records, table, freeze, fs, formulas, styles):
@@ -423,6 +480,11 @@ def detail_conditions(ws, kind, cols, boxes, width, end, fs, layout_version):
         })
 
     record = ref('记录编号')
+    if RECORD_GROUP in cols:
+        grouped = f'{ref(RECORD_GROUP)}<>""'
+        condition(cols[INCLUDE], cols[INCLUDE], f'=AND({grouped},{ref(INCLUDE)}=FALSE)', 'excluded_text', True)
+        condition(cols[INCLUDE], cols[INCLUDE], f'={grouped}', 'group_inclusion', True)
+        condition(cols[DUPLICATE_ISSUE], cols[DUPLICATE_ISSUE], f'={ref(DUPLICATE_ISSUE)}<>""', 'issue', True)
     for field, baseline in EDITABLE[kind].items():
         if field not in cols:
             continue
@@ -500,7 +562,7 @@ def checkbox_value_column(field):
     return f'{field}控件值'
 
 
-def business_sheet(ws, records, fs, kind, layout_version, business_layout):
+def business_sheet(ws, records, fs, kind, layout_version, business_layout, choices):
     if kind in IMAGE_KINDS:
         headers, table = screenshot_headers(layout_version, business_layout), IMAGE_TABLES[kind]
         widths = ((12, 28, 44, 18, 17, 16, 16, 18, 17, 18, 15, 22, 33, 34) if business_layout
@@ -516,6 +578,8 @@ def business_sheet(ws, records, fs, kind, layout_version, business_layout):
         wrap = ('项目名称', REMARK)
     if business_layout and REVIEW in headers:
         widths += (36,)
+    if layout_version >= RECORD_LAYOUT:
+        widths += (18, 34)
     boxes = checkbox_fields(kind)
     styles.update(dict.fromkeys(boxes, 'checkbox'))
     cols = {name: index for index, name in enumerate(headers)}
@@ -525,8 +589,13 @@ def business_sheet(ws, records, fs, kind, layout_version, business_layout):
     storage = {field: len(headers) + 1 + index for index, field in enumerate(boxes)}
     for field, col in storage.items():
         column = xl_col_to_name(col)
+        raw = f'INDEX(${column}$2:${column}${max(2, len(records) + 1)},[@[{CHECKBOX_INDEX}]])'
+        if field == INCLUDE and choices:
+            first, last = GROUP_HEADER_ROW + 1, GROUP_HEADER_ROW + len(choices)
+            selection = f'VLOOKUP([@[{RECORD_GROUP}]],\'统计总览\'!$A${first}:$B${last},2,FALSE)'
+            raw = f'IF([@[{RECORD_GROUP}]]="",{raw},IF({selection}="{GROUP_HISTORY}",{raw},{selection}=[@[记录编号]]))'
         formulas[cols[field]] = (
-            f'=IF([@[记录编号]]="","",INDEX(${column}$2:${column}${max(2, len(records) + 1)},[@[{CHECKBOX_INDEX}]]))'
+            f'=IF([@[记录编号]]="","",{raw})'
         )
         ws.write_string(0, col, checkbox_value_column(field))
     ws.set_column(len(headers), max(storage.values()), None, None, {'hidden': True})
@@ -573,6 +642,8 @@ def business_sheet(ws, records, fs, kind, layout_version, business_layout):
         for name in boxes:
             col = cols[name]
             ws.write_boolean(row, storage[name], data[name])
+            if name == INCLUDE and data.get(RECORD_GROUP):
+                continue
             address = xl_rowcol_to_cell(row, storage[name], row_abs=True, col_abs=True)
             # XlsxWriter creates and positions the VML shape. Its checkbox variant is set after close.
             ws.insert_button(row, col, {'caption': ' ', 'description': f'{address}:{int(data[name])}',
@@ -680,7 +751,7 @@ def summary_sheet(ws, result, orders, invoices, fs):
 
     band(2, full, '发票整理总览', 'title')
     band(3, full, 'INVOICE MANAGEMENT', 'subtitle')
-    groups = result['groups']
+    groups = result.get('record_groups', result['groups'])
     conflicts = sum(bool(group['conflict_reasons']) for group in groups)
     detection = f'{len(groups)} 组 · {conflicts} 组冲突待核实' if groups else '无重复'
     for columns, name, value in [
@@ -885,6 +956,7 @@ def render_workbook(canonical, temp_dir):
     files = result['files']
     layout_version = result['layout_version']
     business_layout = is_business_layout(result)
+    choices = group_choices(canonical)
     output = BytesIO()
     with TemporaryFile(dir=temp_dir) as template:
         with xlsxwriter.Workbook(template, {'strings_to_formulas': False, 'strings_to_urls': False}) as book:
@@ -894,14 +966,17 @@ def render_workbook(canonical, temp_dir):
                 book.set_custom_property('InvoiceOrganizerRun', managed['batch'])
             fs = formats(book)
             summary, screenshot, invoice, unclassified = (book.add_worksheet(name) for name in SHEET_NAMES[:4])
-            orders, invoices = (business_sheet(ws, canonical['records'][kind], fs, kind, layout_version, business_layout)
+            orders, invoices = (business_sheet(ws, canonical['records'][kind], fs, kind, layout_version,
+                                               business_layout, choices)
                                 for ws, kind in ((screenshot, 'screenshot'), (invoice, 'invoice')))
             unclassified_sheet(unclassified, [entry for entry in files if entry.get('kind') == 'unclassified'], fs)
             if business_layout:
                 kind = 'nonstandard'
                 sheet = book.add_worksheet(DETAIL_SHEETS[kind])
-                orders.extend(business_sheet(sheet, canonical['records'][kind], fs, kind, layout_version, business_layout))
+                orders.extend(business_sheet(sheet, canonical['records'][kind], fs, kind, layout_version,
+                                             business_layout, choices))
             summary_sheet(summary, result, orders, invoices, fs)
+            write_group_choices(summary, choices, fs)
             metadata = [(kind, record['cells']['记录编号'], ','.join(record['unknown']))
                         for kind, records in canonical['records'].items() for record in records if record['unknown']]
             if metadata:

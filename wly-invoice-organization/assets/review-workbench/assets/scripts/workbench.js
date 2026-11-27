@@ -118,7 +118,7 @@
       const matches = group.records.filter(record => {
         if (filter !== "all" && filter !== category(record.draft.status)) return false;
         const { merchant, products, number, items } = record.draft.values;
-        return !query || [group.name, merchant, products, number, items]
+        return !query || [group.name, record.id, record.duplicateGroup, merchant, products, number, items]
           .some(text => text?.toLocaleLowerCase().includes(query));
       });
       if (!matches.length) continue;
@@ -246,6 +246,41 @@
     $("reject").hidden = $("confirm").hidden = !record;
     if (!record) return;
     badge($("record-state"), record.draft.status);
+    if (record.batch) form.append(element("p", "original", `录入批次 ${record.batch}`));
+    if (record.duplicateIssue) form.append(element("p", "original", record.duplicateIssue));
+    if (record.duplicateGroup) {
+      const group = record.duplicateGroup;
+      const members = data.duplicateGroups.get(group);
+      const base = Review.inclusionChoice(members);
+      const choice = data.inclusion.get(group)?.id || base;
+      const label = element("label", "field-label", `${group} 计入记录 `);
+      const menu = element("select");
+      menu.id = "duplicate-inclusion";
+      const options = [Review.noInclusion, ...members.map(member => member.id)];
+      if (base === Review.historicalInclusion) options.unshift(base);
+      for (const id of options) {
+        const option = element("option", "", id);
+        option.value = id;
+        if (id === Review.historicalInclusion && choice !== id) option.disabled = true;
+        menu.append(option);
+      }
+      menu.value = choice;
+      menu.addEventListener("change", () => void doLoad(async () => {
+        const next = new Map(data.inclusion);
+        if (menu.value === base) next.delete(group);
+        else next.set(group, { group, id: menu.value,
+          base: members.filter(member => member.included).map(member => member.id).sort().join(",") });
+        try {
+          await storage.setPreference(`inclusion:${data.fingerprint}`, [...next.values()]);
+          data.inclusion = next;
+          notice("save-status", "计入选择已保存");
+        } finally {
+          renderFields(record);
+        }
+      }));
+      label.append(menu);
+      form.append(label);
+    }
     for (const field of fields[record.kind]) {
       const row = element("div", "field");
       const label = element("label", "field-label", field.header);
@@ -321,10 +356,13 @@
     const prior = rememberedSource && await storage.fingerprintForName(context.name);
     if (!known && prior && prior !== fingerprint && await choose($("changed-dialog")) !== "start") return;
     const release = data?.fingerprint === fingerprint ? data.release : await ReviewStorage.claim(fingerprint);
-    let restored;
+    let restored, inclusion;
+    const duplicateGroups = Review.duplicateGroups(records);
     try {
       await storage.activate(fingerprint, dataset, rememberedSource);
       restored = await storage.restore(fingerprint, dataset);
+      const saved = await storage.preference(`inclusion:${fingerprint}`);
+      inclusion = new Map(ReviewStorage.matchingInclusion(saved, duplicateGroups).map(choice => [choice.group, choice]));
     } catch (error) {
       if (release !== data?.release) release();
       throw error;
@@ -333,7 +371,7 @@
     const order = groups.flatMap(group => group.records);
     const byKey = new Map(order.map(record => [record.key, record]));
     if (data && data.release !== release) data.release();
-    data = { ...dataset, release, groups, order, byKey };
+    data = { ...dataset, release, groups, order, byKey, duplicateGroups, inclusion };
     if (context.directory) knownDirectory = context.directory;
     ReviewStorage.tabFingerprint(fingerprint);
     failedDrafts.clear();
@@ -424,7 +462,8 @@
   $("backup-progress").addEventListener("click", () => void doLoad(async () => {
     $("progress-tools").open = false;
     const records = data.order.map(({ key, draft, lastConfirmed }) => ({ key, draft, lastConfirmed }));
-    const backup = { schema: ReviewStorage.schema, fingerprint: data.fingerprint, selected, records };
+    const backup = { schema: ReviewStorage.schema, fingerprint: data.fingerprint, selected, records,
+      inclusion: [...data.inclusion.values()] };
     ReviewFiles.downloadFile(JSON.stringify(backup), "发票审核草稿.json", "application/json");
     notice("action-message", "已发起下载审核草稿备份。");
   }));
@@ -444,8 +483,13 @@
         throw new Error("无法读取审核草稿备份。请选择工作台导出的 JSON 文件。");
       }
       const snapshots = ReviewStorage.readBackup(backup, data.fingerprint, data.byKey);
+      const inclusion = ReviewStorage.matchingInclusion(backup.inclusion, data.duplicateGroups);
+      if (backup.inclusion !== undefined && (!Array.isArray(backup.inclusion) || inclusion.length !== backup.inclusion.length)) {
+        throw new Error("审核草稿备份中的计入选择无效。");
+      }
       if (!window.confirm("将用备份替换当前工作簿的本地审核草稿和最近确认结果。继续恢复？")) return;
-      await storage.restoreBackup(data.fingerprint, backup.selected, snapshots);
+      await storage.restoreBackup(data.fingerprint, backup.selected, snapshots, inclusion);
+      data.inclusion = new Map(inclusion.map(choice => [choice.group, choice]));
       for (const [key, snapshot] of snapshots) Object.assign(data.byKey.get(key), snapshot);
       failedDrafts.clear();
       notice("save-status", "已恢复备份草稿");
@@ -559,7 +603,11 @@
         }
       }
       await new Promise(resolve => setTimeout(resolve, 0));
-      const result = await ReviewWorkbook.exportCopy(data.bytes, data.order);
+      const records = data.order.map(record => {
+        const choice = data.inclusion.get(record.duplicateGroup);
+        return choice ? { ...record, included: choice.id === record.id } : record;
+      });
+      const result = await ReviewWorkbook.exportCopy(data.bytes, records);
       if (canWrite) {
         try {
           const name = await ReviewFiles.write(directory, result);

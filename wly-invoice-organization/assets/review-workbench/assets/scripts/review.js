@@ -25,6 +25,24 @@ globalThis.Review = (() => {
   const sheetNames = { screenshot: "截图订单明细", invoice: "标准发票明细", nonstandard: "非标准图片明细" };
   const isImageOrder = kind => fields[kind] === imageFields;
   const groupKey = record => isImageOrder(record.kind) ? `${record.kind}:${record.source}` : record.key;
+  const noInclusion = "全部不计入";
+  const historicalInclusion = "保留历史计入";
+  const batchPattern = /^(?:第[1-9]\d*批|历史批次未知)$/;
+
+  function duplicateGroups(records) {
+    const groups = new Map();
+    for (const record of records) {
+      if (!record.duplicateGroup) continue;
+      if (!groups.has(record.duplicateGroup)) groups.set(record.duplicateGroup, []);
+      groups.get(record.duplicateGroup).push(record);
+    }
+    return groups;
+  }
+
+  function inclusionChoice(records) {
+    const chosen = records.filter(record => record.included);
+    return chosen.length > 1 ? historicalInclusion : chosen[0]?.id || noInclusion;
+  }
 
   // Spreadsheet numbers can use exponent notation. Expand them without using a floating-point value.
   function decimal(value) {
@@ -140,5 +158,6 @@ globalThis.Review = (() => {
     states, legacyStates, pending, rejected, passed, category, statusHeader, fields, sheetNames, isImageOrder, groupKey,
     decimal, validMoney, textValue,
     snapshot, recordInfo, update, changed, confirm, reject, reset, next,
+    noInclusion, historicalInclusion, batchPattern, duplicateGroups, inclusionChoice,
   };
 })();

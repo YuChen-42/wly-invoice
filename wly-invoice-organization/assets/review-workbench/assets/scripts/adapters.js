@@ -44,7 +44,8 @@ async function PreloadedDataAdapter(payload, workbook) {
   }
   const keys = new Set();
   const records = payload.records.map(item => {
-    const { key, id, kind, source, sourceId, target, split, excel, status, unknown } = item;
+    const { key, id, kind, source, sourceId, target, split, excel, status, unknown,
+      batch = null, duplicateGroup = null, duplicateIssue = null, included = null } = item;
     const sourceFile = assets.get(sourceId);
     const fields = Object.hasOwn(Review.fields, kind) ? Review.fields[kind] : null;
     check(fields && typeof id === "string" && id && key === `${kind}:${id}` && !keys.has(key)
@@ -62,10 +63,16 @@ async function PreloadedDataAdapter(payload, workbook) {
     const original = normalize(item.original);
     const values = normalize(item.values);
     check(unknown.every(flag => fields.some(field => field.id === flag) && !values[flag]));
+    check(batch === null ? duplicateGroup === null && duplicateIssue === null && included === null
+      : typeof batch === "string" && Review.batchPattern.test(batch) && typeof included === "boolean"
+        && (duplicateGroup === null || /^DUP-\d{3,}$/.test(duplicateGroup))
+        && (duplicateIssue === null || typeof duplicateIssue === "string"));
     keys.add(key);
     return Review.recordInfo({ key, id, kind, source, sourceId, target, split, excel,
+      batch, duplicateGroup, duplicateIssue, included,
       displayName: sourceFile.name }, original, values, unknown, status);
   });
+  check([...Review.duplicateGroups(records).values()].every(members => members.length > 1));
   return {
     bytes, records, fingerprint, previousDatasets,
     context: { name: payload.workbookName },

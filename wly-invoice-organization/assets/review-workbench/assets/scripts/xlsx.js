@@ -12,6 +12,7 @@ globalThis.ReviewWorkbook = (() => {
   const META_HEADERS = ["工作表类型", "记录编号", "无法确定字段"];
   const { statusHeader, states, legacyStates, pending, rejected, fields, sheetNames, isImageOrder, groupKey } = Review;
   const names = ["统计总览", sheetNames.screenshot, sheetNames.invoice, "待分类文件"];
+  const groupHeaderRow = 41;
 
   const elements = (node, name, ns = M) => node.getElementsByTagNameNS(ns, name);
   const children = (node, name, ns = M) => [...(node?.children || [])]
@@ -196,6 +197,8 @@ globalThis.ReviewWorkbook = (() => {
     if (imageOrder) required.push("来源文件编号", "订单拆分状态");
     for (const header of required) check(headers.has(header), `「${name}」缺少「${header}」列。`);
     sheet.headers = headers;
+    const storageCells = headers.has("录入批次")
+      ? new Map([...elements(doc, "c")].map(cell => [cell.getAttribute("r"), cell])) : null;
     const cellsById = new Map();
     const hyperlinks = new Map();
     for (const link of elements(doc, "hyperlink")) {
@@ -233,6 +236,24 @@ globalThis.ReviewWorkbook = (() => {
       const source = imageOrder ? value("来源文件编号") : id;
       check(source, `「${name}」的 ${id} 缺少来源文件编号。`);
       const key = `${kind}:${id}`;
+      const batch = value("录入批次") || null;
+      const duplicateGroup = value("重复记录组") || null;
+      const duplicateIssue = value("重复核验") || null;
+      let included = null;
+      if (headers.has("录入批次")) {
+        check(Review.batchPattern.test(batch), `记录 ${id} 的录入批次无效。`);
+        const position = Number(readCell(get("控件序号"), strings).value) + 1;
+        check(Number.isInteger(position) && position > 1 && position <= rows.length,
+          `记录 ${id} 的计入控件序号无效。`);
+        const raw = readCell(storageCells.get(headers.get("是否计入控件值") + position), strings);
+        check(raw.type === "b" && ["0", "1"].includes(raw.value), `记录 ${id} 的计入值无效。`);
+        included = raw.value === "1";
+        if (duplicateGroup) {
+          const selection = book.groupSelections.get(duplicateGroup);
+          check(selection, `记录 ${id} 缺少重复记录组的计入选择。`);
+          if (selection.value !== Review.historicalInclusion) included = selection.value === id;
+        }
+      }
       const targets = [...fields[kind], { id: "status", header: statusHeader }, { id: "id", header: "记录编号" }];
       const excel = {
         sheet: name, row: index,
@@ -243,6 +264,7 @@ globalThis.ReviewWorkbook = (() => {
           key, id, kind, source, target: hyperlinks.get(linkAddress) || "",
           displayName: value("源文件"),
           split: imageOrder && value("订单拆分状态") === "待人工拆分",
+          batch, duplicateGroup, duplicateIssue, included,
           excel,
         },
         original, values, status,
@@ -303,7 +325,23 @@ globalThis.ReviewWorkbook = (() => {
     const stringsPath = stringsRel ? partTarget(BOOK, stringsRel, "sharedStrings") : null;
     const strings = stringsPath ? [...elements(xml(parts, stringsPath), "si")]
       .map(node => unescapeText(richText(node))) : [];
-    const book = { parts, doc, sheets, stringsPath, strings };
+    const summary = sheets.find(sheet => sheet.name === names[0]);
+    const summaryDoc = xml(parts, summary.path);
+    const groupSelections = new Map();
+    const summaryRows = children(child(summaryDoc.documentElement, "sheetData"), "row");
+    const groupHeader = summaryRows.find(row => Number(row.getAttribute("r")) === groupHeaderRow);
+    if (groupHeader && readCell(rowCells(groupHeader).get("A"), strings).value === "重复记录组") {
+      for (const row of summaryRows.filter(row => Number(row.getAttribute("r")) > groupHeaderRow)) {
+        const cells = rowCells(row);
+        const id = cellValue(cells.get("A"), strings, "重复记录组");
+        if (!id) continue;
+        const cell = cells.get("B");
+        const value = cellValue(cell, strings, "计入记录") || Review.noInclusion;
+        check(/^DUP-\d{3,}$/.test(id) && !groupSelections.has(id), "工作簿包含无效或重复的记录组编号。");
+        groupSelections.set(id, {cell, value});
+      }
+    }
+    const book = { parts, doc, sheets, stringsPath, strings, summary, summaryDoc, groupSelections };
     const details = Object.entries(sheetNames).filter(([, name]) => visible.includes(name))
       .map(([kind, name]) => readDetail(book, sheets.find(sheet => sheet.name === name), kind));
     const all = new Map(details.flatMap(detail => detail.records.map(record => [record.details.key, record])));
@@ -311,6 +349,12 @@ globalThis.ReviewWorkbook = (() => {
     const unknowns = readMeta(book, meta, all);
     const records = [...all.values()].map(({ details, original, values, status }) =>
       Review.recordInfo(details, original, values, unknowns.get(details.key) || [], status));
+    const groups = Review.duplicateGroups(records);
+    check(groups.size === groupSelections.size && [...groups].every(([id, members]) => {
+      const choice = groupSelections.get(id)?.value;
+      return members.length > 1 && (choice === Review.noInclusion || choice === Review.historicalInclusion
+        || members.some(record => record.id === choice));
+    }), "工作簿内的重复记录组或计入选择无效。");
     const imageLinks = new Map();
     for (const record of records.filter(item => isImageOrder(item.kind))) {
       const key = groupKey(record);
@@ -404,6 +448,20 @@ globalThis.ReviewWorkbook = (() => {
     const edits = new Map();
     const changed = new Map();
     let sharedRemoved = 0;
+    for (const [id, members] of Review.duplicateGroups(book.records)) {
+      const selected = Review.inclusionChoice(members.map(record => updates.get(record.key)));
+      const group = book.groupSelections.get(id);
+      if (group.value === selected) {
+        check(members.every(record => record.included === updates.get(record.key).included),
+          "保留历史计入时不能改变组内选择。");
+        continue;
+      }
+      check(selected !== Review.historicalInclusion, "重复记录组最多只能计入一条记录。");
+      check(group.cell, `缺少 ${id} 的工作簿计入选择单元格。`);
+      if (group.cell.getAttribute("t") === "s") sharedRemoved++;
+      writeCell(group.cell, selected, false);
+      edits.set(book.summary.path, serialize(book.summaryDoc));
+    }
     for (const sheet of book.details) {
       const { kind } = sheet;
       const cellsChanged = [];
@@ -420,6 +478,17 @@ globalThis.ReviewWorkbook = (() => {
           throw new Error(`记录 ${record.id} 的人工审核情况需要重新确认。`);
         }
         const { row, cells, index: rowNumber } = sheet.cellsById.get(base.details.id);
+        if (base.details.duplicateGroup && typeof record.included === "boolean") {
+          const column = sheet.headers.get("是否计入");
+          const cell = cells.get(column);
+          const cache = child(cell, "v");
+          check(child(cell, "f") && cache && cell.getAttribute("t") === "b", "重复记录缺少计入公式。");
+          const value = record.included ? "1" : "0";
+          if (cache.textContent !== value) {
+            cellsChanged.push([base.details.id, column, cell.cloneNode(true), true]);
+            cache.textContent = value;
+          }
+        }
         const resultFields = [...fields[kind], { id: "status", header: statusHeader }];
         for (const { id, header, money } of resultFields) {
           const value = id === "status" ? record.draft.status : record.draft.values[id];
@@ -486,10 +555,11 @@ globalThis.ReviewWorkbook = (() => {
       const { cellsChanged, upgradedRules } = changes;
       const originalXml = xml(book.parts, sheet.path);
       const existingCells = new Set([...elements(originalXml, "c")].map(cell => cell.getAttribute("r")));
-      for (const [id, column, before] of cellsChanged) {
+      for (const [id, column, before, cachedFormula] of cellsChanged) {
         const cell = sheet.cellsById.get(id).cells.get(column);
         check(cell && cell.getAttribute("s") === before.getAttribute("s")
-          && !child(cell, "f"), "导出的识别字段样式或类型已变化。");
+          && (cachedFormula ? child(cell, "f")?.textContent === child(before, "f")?.textContent : !child(cell, "f")),
+        "导出的识别字段样式或类型已变化。");
         if (existingCells.has(cell.getAttribute("r"))) cell.replaceWith(before);
         else cell.remove();
       }
@@ -508,6 +578,8 @@ globalThis.ReviewWorkbook = (() => {
       const expected = updates.get(record.key);
       const original = originals.get(record.key);
       check(expected && original && record.target === original.target && record.source === original.source
+        && record.batch === original.batch && record.duplicateGroup === original.duplicateGroup
+        && record.duplicateIssue === original.duplicateIssue && record.included === expected.included
         && record.draft.status === expected.draft.status
         && same([...record.draft.unknown].sort(), [...expected.draft.unknown].sort())
         && fields[record.kind].every(field => record.original[field.id] === original.original[field.id]

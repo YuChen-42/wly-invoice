@@ -1,6 +1,7 @@
 import argparse
 from io import BytesIO
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -15,7 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wly-invoice-organi
 from invoice import MAIN_NS, digest, prepare, read_json, read_ofd, save_json
 from invoice_data import SNAPSHOT, read_snapshot
 from review_workbench import read_preloaded
-from workbook_history import Workbook
+from workbook import BATCH_NUMBER, GROUP_HEADER_ROW, GROUP_NONE, INCLUDE, RECORD_GROUP, UNKNOWN_BATCH
+from workbook_history import Styles, Workbook
 from workspace import (
     EVIDENCE, FULL, INCREMENTAL, INCREMENTAL_RUN, OUTPUT, PROCESSED, REVIEW, RUN, WORKBOOK,
     begin_run, commit_run, start, workspace_for,
@@ -187,10 +189,11 @@ class ManagedWorkspaceTest(unittest.TestCase):
         rows = doc.sheets['screenshot']
         self.assertEqual(rows.get(2, '店铺名称'), '用户修正')
         self.assertEqual(rows.get(2, '人工审核情况'), '修改后确认')
-        self.assertEqual(rows.cells[rows.columns['店铺名称'] + '2'].get('s'), past.cells['B2'].get('s'))
+        self.assertEqual(rows.cells[rows.columns['店铺名称'] + '2'].get('s'),
+                         Styles(doc, old).get(past.cells['B2'].get('s')))
         self.assertIsNone(rows.get(3, '实际支付金额'))
         self.assertEqual(len(rows.records), 5)
-        self.assertTrue(rows.get(5, '重复标识').startswith('重复'))
+        self.assertTrue(rows.get(5, RECORD_GROUP))
         invoice = doc.sheets['invoice']
         self.assertEqual(invoice.get(2, '发票号码'), '000123')
         self.assertTrue((self.output / invoice.evidence(2)).is_file())
@@ -215,12 +218,12 @@ class ManagedWorkspaceTest(unittest.TestCase):
         original = Path(first['workbook']).read_bytes()
         with self.assertRaisesRegex(ValueError, '重新|重做'):
             self.begin()
-        with self.assertRaisesRegex(ValueError, '没有待处理文件'):
-            self.begin('incremental')
+        self.assertEqual(self.begin('incremental')['status'], 'no_pending_files')
         self.begin(replace=True)
         args = self.parse({'SRC-001': {'number': '000002', 'items': ['文具'], 'amount': 8}},
                           {'SRC-001': {'kind': 'invoice'}})
         replaced = commit_run(args)
+        self.assertEqual(replaced['last_batch'], 1)
         saved = Path(replaced['backup'])
         self.assertEqual((saved / WORKBOOK).read_bytes(), original)
         self.assertTrue((saved / REVIEW / '发票审核.html').is_file())
@@ -296,7 +299,8 @@ class ManagedWorkspaceTest(unittest.TestCase):
 
         self.image(self.source / '一张.png')
         self.begin()
-        commit_run(self.parse({}, {'SRC-001': {'kind': 'unclassified'}}))
+        first = commit_run(self.parse({}, {'SRC-001': {'kind': 'unclassified'}}))
+        self.assertEqual(first['last_batch'], 0)
         master = self.output / WORKBOOK
         files = (master, self.output / SNAPSHOT, self.output / REVIEW / '发票审核.html')
         previous = {file: digest(file) for file in files}
@@ -318,9 +322,12 @@ class ManagedWorkspaceTest(unittest.TestCase):
         self.assertEqual(self.begin('incremental')['stage'], 'commit')
         result = commit_run(args)
         self.assertEqual(result['archived'], ['另一张.png'])
+        self.assertEqual(result['last_batch'], 1)
         self.assertEqual(digest(Path(result['backup'])), previous[master])
         self.assertEqual(digest(Path(result['snapshot_backup'])), previous[self.output / SNAPSHOT])
-        self.assertEqual(len(Workbook(master.read_bytes()).sheets['invoice'].records), 1)
+        invoice = Workbook(master.read_bytes()).sheets['invoice']
+        self.assertEqual(list(invoice.records), [2])
+        self.assertEqual(invoice.get(2, BATCH_NUMBER), '第1批')
 
     def complete_with_invoice(self):
         self.image(self.source / '票.png')
@@ -476,11 +483,145 @@ class ManagedWorkspaceTest(unittest.TestCase):
         identity = self.begin('incremental')['files'][0]['id']
         commit_run(self.parse({}, {identity: {'kind': 'screenshot'}}))
         self.assertTrue(failed.is_file())
-        with self.assertRaisesRegex(ValueError, '没有待处理文件'):
-            self.begin('incremental')
+        self.assertEqual(self.begin('incremental')['status'], 'no_pending_files')
         Image.new('RGB', (32, 32), color='white').save(failed)
         manifest = self.begin('incremental')
         self.assertEqual([(entry['path'], entry['id']) for entry in manifest['files']], [('待人工.png', 'SRC-003')])
+
+    def test_record_groups_and_batch_numbers_survive_three_appends(self):
+        import shutil
+
+        image = self.source / '01.png'
+        self.image(image)
+        orders = [{'amount': n, 'boundary': f'{n}-{n + 5}', 'merchant': '商家', 'products': ['商品']}
+                  for n in (10, 20, 30)]
+
+        def write_batch(mode, batch_orders):
+            files = self.begin(mode)['files']
+            parsed = {entry['id']: {'platform': '淘宝', 'orders': batch_orders} for entry in files}
+            kinds = {entry['id']: {'kind': 'screenshot'} for entry in files}
+            return commit_run(self.parse(parsed, kinds))
+
+        shutil.copyfile(image, self.source / '02.png')
+        first = write_batch('full', orders)
+        self.assertEqual([group['members'] for group in first['duplicate_groups']],
+                         [[f'IMG-001-0{i}', f'IMG-002-0{i}'] for i in (1, 2, 3)])
+        self.assertEqual(first['last_batch'], 1)
+        master = self.output / WORKBOOK
+        book = Workbook(master.read_bytes())
+        summary = book.sheets['summary']
+        cell_value(summary.cells[f'B{GROUP_HEADER_ROW + 1}'], 'IMG-002-01', 'inlineStr')
+        cell_value(summary.cells[f'B{GROUP_HEADER_ROW + 2}'], GROUP_NONE, 'inlineStr')
+        master.write_bytes(book.package.write())
+
+        for batch in (2, 3, 4):
+            shutil.copyfile(image, self.incoming / '重复.png')
+            current = write_batch('incremental', orders)
+            self.assertEqual(current['last_batch'], batch)
+            self.assertEqual([g['record_count'] for g in current['duplicate_groups']], [batch + 1] * 3)
+        master_book = Workbook(master.read_bytes())
+        detail = master_book.sheets['screenshot']
+        rows = {identity: index for index, identity in detail.records.items()}
+        self.assertEqual({identifier for identifier, index in rows.items() if detail.get(index, INCLUDE) == '1'},
+                         {'IMG-002-01', 'IMG-001-03'})
+        self.assertEqual([detail.get(rows[f'IMG-{source:03}-01'], BATCH_NUMBER) for source in range(1, 6)],
+                         ['第1批', '第1批', '第2批', '第3批', '第4批'])
+        self.assertEqual(float(master_book.sheets['summary'].rows[18]['H']), 40)
+        self.assertEqual(len(list((self.incoming / PROCESSED).glob('*/*.png'))), 3)
+
+    def test_duplicate_image_parse_differences_and_ambiguous_boundaries(self):
+        self.image(self.source / '01.png')
+        self.image(self.source / '02.png')
+        self.begin()
+        parsed = {
+            'SRC-001': {'platform': '淘宝', 'orders': [
+                {'amount': 10, 'boundary': '10-19', 'products': ['原商品']},
+                {'amount': 20, 'boundary': '20-30'},
+                {'amount': 30, 'boundary': '31-40'},
+            ]},
+            'SRC-002': {'platform': '淘宝', 'orders': [
+                {'amount': 11, 'boundary': '10-19', 'products': ['另一商品']},
+                {'amount': 50, 'boundary': '20-40'},
+            ]},
+        }
+        report = commit_run(self.parse(parsed, {source: {'kind': 'nonstandard'} for source in parsed}))
+        group, = report['duplicate_groups']
+        self.assertEqual(group['members'], ['NSR-001', 'NSR-004'])
+        self.assertEqual(group['conflict_reasons'], ['商品名称识别不一致', '实付金额识别不一致'])
+        self.assertEqual(report['unmatched_duplicate_records'], ['NSR-002', 'NSR-003', 'NSR-005'])
+        self.assertEqual(len(report['duplicate_source_groups']), 1)
+        detail = Workbook((self.output / WORKBOOK).read_bytes()).sheets['nonstandard']
+        self.assertEqual([detail.get(i, INCLUDE) for i in detail.records], ['1', '0', '0', '0', '0'])
+
+    def test_empty_and_lock_only_append_are_successful_without_version(self):
+        import json
+        from invoice import __file__ as cli
+
+        self.complete_with_invoice()
+        before = {item.name: digest(item) for item in self.output.iterdir() if item.is_file()}
+        for lock_only in (False, True):
+            if lock_only:
+                (self.incoming / '~$临时.XLSX').write_bytes(b'Excel lock')
+            result = subprocess.run([sys.executable, '-B', cli, 'begin', str(self.incoming), '--mode', 'incremental',
+                                     '--run', str(self.task / INCREMENTAL_RUN), '--workspace-root', str(self.root)],
+                                    encoding='utf-8', capture_output=True, check=True)
+            self.assertEqual(json.loads(result.stdout)['status'], 'no_pending_files')
+            self.assertEqual(json.loads(result.stdout)['source_count'], 0)
+            self.assertFalse(result.stderr)
+        self.assertEqual({item.name: digest(item) for item in self.output.iterdir() if item.is_file()}, before)
+        self.assertEqual(list((self.output / '版本备份').iterdir()), [])
+        self.assertFalse((self.task / INCREMENTAL_RUN).exists())
+
+        (self.incoming / '普通.xlsx').write_bytes(b'Excel workbook')
+        files = self.begin('incremental')['files']
+        self.assertEqual([(entry['path'], entry['unsupported']) for entry in files], [('普通.xlsx', True)])
+        report = commit_run(self.parse({}, {}))
+        self.assertEqual((report['unsupported_files'], report['last_batch']), (1, 1))
+        self.image(self.incoming / '无法读取.png')
+        with patch('invoice.digest', side_effect=PermissionError('denied')):
+            with self.assertRaisesRegex(ValueError, 'denied'):
+                self.begin('incremental')
+
+    def test_legacy_snapshot_preserves_ambiguous_counted_rows_and_reports_them(self):
+        from invoice import bundle_review_workbench
+        from invoice_data import write_snapshot
+        from workbook import BUSINESS_REVIEW_LAYOUT, canonical_data, render_workbook
+
+        for name in ('01.png', '02.png'):
+            self.image(self.source / name)
+        self.begin()
+        parsed = {'number': '000001', 'items': ['纸张'], 'amount': '10'}
+        commit_run(self.parse({source: parsed for source in ('SRC-001', 'SRC-002')},
+                              {source: {'kind': 'invoice'} for source in ('SRC-001', 'SRC-002')}))
+        old = read_snapshot(self.output / SNAPSHOT)['data']
+        old['layout_version'] = BUSINESS_REVIEW_LAYOUT
+        for entry in old['files']:
+            del entry['record_duplicates'], entry['batch_number']
+        del old['record_groups'], old['last_batch'], old['last_record_group']
+        old.update(output=str(self.output), workbook_name=WORKBOOK)
+        canonical = canonical_data(old)
+        workbook = render_workbook(canonical, self.output)
+        (self.output / WORKBOOK).write_bytes(workbook)
+        write_snapshot(self.output, old, digest(self.output / WORKBOOK))
+        bundle_review_workbench(self.output, canonical, workbook, directory=REVIEW, workbook_name=WORKBOOK)
+        self.image(self.incoming / '03.png')
+        incoming, = self.begin('incremental')['files']
+        result = commit_run(self.parse({incoming['id']: parsed}, {incoming['id']: {'kind': 'invoice'}}))
+        warning, = result['inheritance_warnings']
+        self.assertIn('INV-001, INV-002', warning)
+        detail = Workbook((self.output / WORKBOOK).read_bytes()).sheets['invoice']
+        self.assertEqual([detail.get(i, BATCH_NUMBER) for i in detail.records], [UNKNOWN_BATCH, UNKNOWN_BATCH, '第2批'])
+        self.assertEqual([detail.get(i, INCLUDE) for i in detail.records], ['1', '1', '0'])
+        self.assertEqual(result['duplicate_groups'][0]['members'], ['INV-001', 'INV-002', 'INV-003'])
+
+        (self.output / SNAPSHOT).unlink()
+        self.image(self.incoming / '04.png')
+        incoming, = self.begin('incremental')['files']
+        recovered = commit_run(self.parse({incoming['id']: parsed}, {incoming['id']: {'kind': 'invoice'}}))
+        self.assertEqual(recovered['last_batch'], 3)
+        self.assertEqual(recovered['duplicate_groups'][0]['members'], ['INV-001', 'INV-002', 'INV-003', 'INV-004'])
+        detail = Workbook((self.output / WORKBOOK).read_bytes()).sheets['invoice']
+        self.assertEqual([detail.get(i, INCLUDE) for i in detail.records], ['1', '1', '0', '0'])
 
     def test_single_screenshot_adds_every_order_even_with_missing_amount(self):
         self.complete_with_invoice()

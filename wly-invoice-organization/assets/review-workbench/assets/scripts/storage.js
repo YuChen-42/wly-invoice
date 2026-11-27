@@ -76,8 +76,16 @@ globalThis.ReviewStorage = (() => {
         }));
         const keys = new Set(book.records.map(record => record.key));
         const selected = prior.find(([, item]) => keys.has(item.selected))?.[1].selected ?? null;
-        await transaction(["datasets", "original", "confirmed", "draft"], active => {
+        const groups = Review.duplicateGroups(book.records);
+        const inclusion = new Map();
+        for (const [id] of prior) {
+          for (const choice of matchingInclusion(await preference(`inclusion:${id}`), groups)) {
+            if (!inclusion.has(choice.group)) inclusion.set(choice.group, choice);
+          }
+        }
+        await transaction(["datasets", "original", "confirmed", "draft", "settings"], active => {
           active.objectStore("datasets").add({ schema: SCHEMA, selected }, fingerprint);
+          if (inclusion.size) active.objectStore("settings").put([...inclusion.values()], `inclusion:${fingerprint}`);
           for (const [index, record] of book.records.entries()) {
             const key = [fingerprint, record.key];
             const { draft, confirmed } = inherited[index];
@@ -143,8 +151,8 @@ globalThis.ReviewStorage = (() => {
       });
     }
 
-    function restoreBackup(fingerprint, selected, snapshots) {
-      return transaction(["datasets", "draft", "confirmed"], active => {
+    function restoreBackup(fingerprint, selected, snapshots, inclusion) {
+      return transaction(["datasets", "draft", "confirmed", "settings"], active => {
         const drafts = active.objectStore("draft");
         const confirmed = active.objectStore("confirmed");
         for (const [id, { draft, lastConfirmed }] of snapshots) {
@@ -154,6 +162,7 @@ globalThis.ReviewStorage = (() => {
           else confirmed.delete(key);
         }
         active.objectStore("datasets").put({ schema: SCHEMA, selected }, fingerprint);
+        active.objectStore("settings").put(inclusion, `inclusion:${fingerprint}`);
       });
     }
 
@@ -163,6 +172,19 @@ globalThis.ReviewStorage = (() => {
       preference, setPreference, activate, restore, saveDraft, saveConfirmed, saveSelection, fingerprintForName, restoreBackup,
       hasDataset: async fingerprint => Boolean(await get("datasets", fingerprint)),
     };
+  }
+
+  function matchingInclusion(choices, groups) {
+    const seen = new Set();
+    return (Array.isArray(choices) ? choices : []).filter(choice => {
+      const records = groups.get(choice?.group);
+      if (!records || seen.has(choice.group)) return false;
+      const included = records.filter(record => record.included).map(record => record.id).sort().join(",");
+      if (choice.base !== included || !(choice.id === Review.noInclusion
+        || records.some(record => record.id === choice.id))) return false;
+      seen.add(choice.group);
+      return true;
+    });
   }
 
   function readBackup(backup, fingerprint, records) {
@@ -224,5 +246,5 @@ globalThis.ReviewStorage = (() => {
     }
   }
 
-  return { connect, fingerprint, claim, tabFingerprint, readBackup, schema: SCHEMA };
+  return { connect, fingerprint, claim, tabFingerprint, readBackup, matchingInclusion, schema: SCHEMA };
 })();

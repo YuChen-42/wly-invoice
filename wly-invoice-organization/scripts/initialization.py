@@ -2,7 +2,7 @@
 
 import shutil
 
-from invoice import digest, is_redirect
+from invoice import digest, excel_lock_file, is_redirect
 
 
 def initialize(root, source, input_name, incremental_name, output_name):
@@ -34,6 +34,8 @@ def initialize(root, source, input_name, incremental_name, output_name):
                     continue
                 if not path.is_file():
                     raise ValueError('无法作为普通文件访问')
+                if excel_lock_file(path):
+                    continue
                 fingerprint = digest(path)
                 with path.open('rb') as original, destination.open('xb') as duplicate:
                     created = True

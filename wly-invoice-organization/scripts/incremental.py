@@ -17,8 +17,9 @@ from invoice import (
     verify_groups, verify_sources, verify_workbook,
 )
 from invoice_data import SNAPSHOT, read_snapshot, write_snapshot
+from record_duplicates import assign_records, previous_batch
 from review_workbench import read_preloaded
-from workbook import BUSINESS_REVIEW_LAYOUT, canonical_data, render_workbook
+from workbook import RECORD_LAYOUT, canonical_data, render_workbook
 from workbook_history import preserve_cell_styles
 from workspace import (
     EVIDENCE, EVIDENCE_KINDS, LAYOUTS, PROCESSED, REVIEW, VERSIONS, WORKBOOK,
@@ -92,16 +93,22 @@ def begin(args, output):
                             for identifier, _ in entry['identities']), default=0) + 1
     managed = {'mode': 'incremental', 'output': str(output), 'previous': previous,
                'previous_snapshot': prior_snapshot, 'previous_review': prior_review, 'next_source': next_source,
-               'next_nonstandard': next_nonstandard, 'processed': PROCESSED,
+               'next_nonstandard': next_nonstandard, 'processed': PROCESSED, 'previous_batch': previous_batch(history),
                'batch': datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + uuid4().hex[:8]}
     run.mkdir(exist_ok=True)
     pending = unarchived_sources(args.input, history['files'])
     manifest = scan(args, managed=managed,
-                    exclude=lambda entry: entry.get('original_sha256') in pending.get(entry['path'], ()))
+                    exclude=lambda entry: bool(entry.get('original_sha256'))
+                    and entry['original_sha256'] in pending.get(entry['path'], ()))
+    for entry in manifest['files']:
+        if failure := entry.get('integrity_issue') or (entry.get('issue') if 'ext' not in entry else None):
+            manifest_path.unlink()
+            raise ValueError(f"{entry['path']}：{failure}")
     check_previous(output, manifest)
     if not manifest['files']:
         manifest_path.unlink()
-        raise ValueError(f"没有待处理文件：{manifest['input']}")
+        run.rmdir()
+        return {**manifest, 'stage': 'no_pending_files', 'status': 'no_pending_files', 'source_count': 0}
     return {**manifest, 'stage': 'classify', 'history_migration': prior_snapshot is None}
 
 
@@ -116,7 +123,7 @@ def prepare_batch(args, manifest):
     batch = fresh_folder(args.run / BATCH_FOLDER)
     result = read_json(args.run / 'prepared.json')
     parse_batch(args, result, manifest['managed']['next_nonstandard'])
-    result.update(evidence_dir=EVIDENCE, evidence_kinds=EVIDENCE_KINDS, layout_version=BUSINESS_REVIEW_LAYOUT)
+    result.update(evidence_dir=EVIDENCE, evidence_kinds=EVIDENCE_KINDS, layout_version=RECORD_LAYOUT)
     verify_sources(manifest, result)
     for entry in result['files']:
         entry['incremental_batch'] = manifest['managed']['batch']
@@ -125,6 +132,7 @@ def prepare_batch(args, manifest):
     # The batch workbook has its own evidence root, totals and duplicate groups.
     batch_result = deepcopy(result)
     batch_result['groups'] = duplicate_groups(batch_result['files'])
+    assign_records(batch_result, history={'files': [], 'last_batch': manifest['managed'].get('previous_batch', 1)})
     save_json(batch / '本次补录数据.json', batch_result)
     failed = [f"{entry['path']} ({'；'.join(entry['issues'])})"
               for entry in result['files'] if entry.get('copy_failed')]
@@ -140,6 +148,7 @@ def prepare_batch(args, manifest):
 def merge_records(history, fresh):
     combined = {**fresh, 'input': history['input'], 'files': [*history['files'], *fresh['files']]}
     combined['groups'] = duplicate_groups(combined['files'], previous_groups=history['groups'])
+    assign_records(combined, history=history)
     verify_groups(combined)
     return combined
 

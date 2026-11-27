@@ -7,7 +7,7 @@ from pathlib import PurePosixPath
 import re
 import shutil
 
-from workbook import EDITABLE, REVIEW, REVIEW_FIELDS, evidence_link_target
+from workbook import BATCH_NUMBER, DUPLICATE_ISSUE, EDITABLE, INCLUDE, RECORD_GROUP, REVIEW, REVIEW_FIELDS, evidence_link_target
 
 
 PAYLOAD_SLOT = '<script id="preloaded-review" type="application/json"></script>'
@@ -154,6 +154,9 @@ def review_records(canonical):
                 'status': cells[REVIEW],
                 'unknown': record['unknown'],
                 'excel': record['excel'],
+                **({'batch': cells[BATCH_NUMBER], 'duplicateGroup': cells[RECORD_GROUP],
+                    'duplicateIssue': cells[DUPLICATE_ISSUE], 'included': cells[INCLUDE]}
+                   if BATCH_NUMBER in cells else {}),
             })
     return records
 

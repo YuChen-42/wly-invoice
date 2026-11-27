@@ -82,6 +82,10 @@ def input_file(source, entry):
     return path
 
 
+def excel_lock_file(path):
+    return path.name.startswith('~$') and path.suffix.casefold() == '.xlsx'
+
+
 def scan(args, *, managed=None, exclude=None):
     source = args.input.resolve(strict=True)
     if not source.is_dir():
@@ -113,6 +117,8 @@ def scan(args, *, managed=None, exclude=None):
                     yield {'path': relative, 'issue': '符号链接或重解析点，未跟随'}
                 elif path.is_dir():
                     yield from collect(path)
+                elif excel_lock_file(path) and path.is_file():
+                    continue
                 else:
                     ext = path.suffix.lower()
                     info = path.stat()
@@ -493,9 +499,10 @@ def duplicate_groups(files, *, previous_groups=()):
 
 
 def report(result):
-    from workbook import file_counts, has_review_columns, is_business_layout
+    from workbook import file_counts, has_review_columns, is_business_layout, record_id
 
-    files, groups = result['files'], result['groups']
+    files, source_groups = result['files'], result['groups']
+    groups = result.get('record_groups', source_groups)
     workbook = Path(result['output']) / result.get('workbook_name', WORKBOOK)
     workbench = workbook.parent / result.get('review_directory', REVIEW_WORKBENCH) / 'index.html'
     preloaded = workbench.with_name(PRELOADED_PAGE)
@@ -523,10 +530,18 @@ def report(result):
         'duplicate_invoice_records': sum(group['record_count'] for group in groups if group['kind'] == 'invoice'),
         'conflict_groups': sum(bool(group['conflict_reasons']) for group in groups),
         'duplicate_groups': groups,
+        **({'duplicate_source_groups': source_groups,
+            'last_batch': result['last_batch'],
+            'unmatched_duplicate_records': [record_id(entry, int(index)) for entry in files
+                                            for index, record in entry.get('record_duplicates', {}).items()
+                                            if 'group' not in record]}
+           if 'record_groups' in result else {}),
         **({'inheritance_warnings': result['inheritance_warnings']} if result.get('inheritance_warnings') else {}),
         'files': [
             {'id': entry['id'], 'source': entry['path'], 'kind': entry.get('kind'),
-             'status': file_status(entry), 'issues': entry['issues'],
+             'status': file_status(entry), 'issues': list(dict.fromkeys([
+                 *entry['issues'], *(record['issue'] for record in entry.get('record_duplicates', {}).values()
+                                     if 'issue' in record)])),
              'evidence': None if entry.get('removed') else entry.get('evidence')}
             for entry in files
         ],
@@ -546,7 +561,7 @@ def file_status(entry):
         return '待人工分类'
     if entry.get('parse_failed'):
         return '解析失败'
-    if entry['issues']:
+    if entry['issues'] or any('issue' in record for record in entry.get('record_duplicates', {}).values()):
         return '待核实' if entry.get('evidence') else '处理异常'
     return '已处理'
 
@@ -788,7 +803,8 @@ def read_detail_edits(rows, index, cols, cells, notes, kind):
 
 def previous_workbook_edits(path, files, *, strict=False):
     from workbook import (
-        DETAIL_SHEETS, INVOICE_SOURCE, REPEAT, REVIEW, REVIEW_FIELDS, REVIEW_STATES, ROW_KEY,
+        DETAIL_SHEETS, GROUP_HISTORY, GROUP_NONE, INCLUDE, INVOICE_SOURCE, RECORD_GROUP, REPEAT, REVIEW,
+        REVIEW_FIELDS, REVIEW_STATES, ROW_KEY,
         detail_records, record_id,
     )
 
@@ -796,6 +812,8 @@ def previous_workbook_edits(path, files, *, strict=False):
     with ZipFile(path) as archive:
         strings = shared_strings(archive)
         metadata = review_metadata(archive, strings) if strict else {}
+        selections = workbook_group_selections(archive, strings)
+        selection_members = defaultdict(set)
         for kind, sheet_path, doc in detail_sheet_parts(archive):
             entries = [entry for entry in files if entry.get('kind') == kind]
             records = {(record_id(entry, position), key) if strict else key: (entry, position)
@@ -819,6 +837,8 @@ def previous_workbook_edits(path, files, *, strict=False):
                 identifier = row.get(cols['记录编号'])
                 if not identifier:
                     continue
+                if group := row.get(cols.get(RECORD_GROUP)):
+                    selection_members[group].add(identifier)
                 key = (identifier, row.get(key_col)) if strict else row.get(key_col)
                 match = records.get(key) if key_col else matches.get(index)
                 if match is None:
@@ -835,6 +855,11 @@ def previous_workbook_edits(path, files, *, strict=False):
                     raise ValueError('前次工作簿存在重复的明细行身份')
                 seen.add(identity)
                 edit = read_detail_edits(rows, index, cols, cells, notes, kind)
+                if group := row.get(cols.get(RECORD_GROUP)):
+                    if group not in selections:
+                        raise ValueError(f'{identifier} 缺少重复记录组的计入选择')
+                    if selections[group] != GROUP_HISTORY:
+                        edit['values'][INCLUDE] = selections[group] == identifier
                 if old_note := edit['notes'].pop('重复处理结果', None):
                     edit['notes'].setdefault(REPEAT, old_note)
                 if strict:
@@ -856,9 +881,35 @@ def previous_workbook_edits(path, files, *, strict=False):
                 warnings.append(f'上一份工作簿的{name}中有 {unmatched} 条人工修改记录无法匹配本次来源。')
         if metadata:
             raise ValueError('完成表包含无法匹配的审核记录元数据')
+        if selections.keys() != selection_members.keys() or any(
+                choice not in (GROUP_NONE, GROUP_HISTORY, None) and choice not in selection_members[group]
+                for group, choice in selections.items()):
+            raise ValueError('完成表的重复记录组包含无效的计入选择')
         if strict:
             inherit_unclassified(archive, strings, files)
     return warnings
+
+
+def workbook_group_selections(archive, strings):
+    from workbook import GROUP_HEADER_ROW, SHEET_NAMES
+
+    part = 'xl/workbook.xml'
+    workbook = ElementTree.fromstring(archive.read(part))
+    summary = workbook.find(f'{MAIN_NS}sheets/{MAIN_NS}sheet[@name="{SHEET_NAMES[0]}"]')
+    if summary is None:
+        return {}
+    page = relationship_part(archive, part, sheet_relationships(archive, part), summary.attrib[REL_ID], 'worksheet')
+    rows = workbook_rows(page, strings)
+    if rows.get(str(GROUP_HEADER_ROW), {}).get('A') != '重复记录组':
+        return {}
+    choices = {}
+    for index, row in rows.items():
+        if int(index) <= GROUP_HEADER_ROW or not (group := row.get('A')):
+            continue
+        if not re.fullmatch(r'DUP-\d{3,}', group) or group in choices:
+            raise ValueError('完成表的重复记录组编号无效或重复')
+        choices[group] = row.get('B')
+    return choices
 
 
 def previous_evidence_rows(path, doc, rows, cols, rels, kind, entries):
@@ -911,7 +962,7 @@ def previous_evidence_rows(path, doc, rows, cols, rels, kind, entries):
 
 def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, layout_version, *, check_values=False):
     from workbook import (
-        EDITABLE, INCLUDE, INVOICE_BASELINE, INVOICE_CHECKBOX, INVOICE_SOURCE, REPEAT,
+        BATCH_NUMBER, DUPLICATE_ISSUE, EDITABLE, INCLUDE, INVOICE_BASELINE, INVOICE_CHECKBOX, INVOICE_SOURCE, RECORD_GROUP, REPEAT,
         REVIEW, ROW_KEY, SCREEN_ORDER_NAMES, STATES, checkbox_fields, checkbox_value_column,
         detail_data, detail_formulas, review_states, screenshot_order_names, source_key,
     )
@@ -934,7 +985,7 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, la
     if pane is None or pane.get('state') != 'frozen' or pane.get('ySplit') != '1':
         raise ValueError(f'{kind} 上未冻结首行')
     if manual:
-        visible = headers.index('源文件') + 1 + (REVIEW in columns)
+        visible = headers.index('源文件') + 1 + sum(field in columns for field in (REVIEW, BATCH_NUMBER, DUPLICATE_ISSUE))
         hidden = {index for col in doc.findall(f'{MAIN_NS}cols/{MAIN_NS}col') if col.get('hidden') == '1'
                   for index in range(int(col.attrib['min']), int(col.attrib['max']) + 1)}
         if (pane.get('xSplit') != '1' or hidden.intersection(range(1, visible + 1))
@@ -1030,7 +1081,10 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, la
             continue
         if manual:
             data = detail_data(entry, position, order, key, groups)
-            for field in (REPEAT, ROW_KEY, *(('来源文件编号', '订单拆分状态') if kind in IMAGE_KINDS else ())):
+            for field in (REPEAT, ROW_KEY, BATCH_NUMBER, RECORD_GROUP, DUPLICATE_ISSUE,
+                          *(('来源文件编号', '订单拆分状态') if kind in IMAGE_KINDS else ())):
+                if field not in columns:
+                    continue
                 if row.get(columns[field]) != data[field]:
                     raise ValueError(f'{record_id} 的 {field} 与来源不符')
             if BUSINESS_TYPE in columns:
@@ -1045,9 +1099,10 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, la
                         or checkbox.find(f'{MAIN_NS}f') is None or checkbox.findtext(f'{MAIN_NS}v') not in ('0', '1')):
                     raise ValueError(f'{record_id} 缺少 {field} 的 Boolean 复选框值')
                 col, storage_row = checkbox_storage_cell(row, sheet_columns, field)
-                expected_controls[address] = col + storage_row
+                if field != INCLUDE or not data.get(RECORD_GROUP):
+                    expected_controls[address] = col + storage_row
                 stored = prior_cell(rows.get(storage_row, {}), cells, col, storage_row, boolean=True)
-                if check_values and stored != data[field]:
+                if check_values and (stored != data[field] or (row.get(columns[field]) == '1') != data[field]):
                     raise ValueError(f'{record_id} 的 {field} 与结构化数据不符')
                 baseline = EDITABLE[kind][field]
                 if prior_cell(row, cells, columns[baseline], index, boolean=True) != data[baseline]:
@@ -1068,6 +1123,7 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, la
                 edit = entry.get('edits', {}).get(str(position), {})
                 if edit.get('preserve_notes'):
                     verify_preserved_notes(comments, columns, index, edit['notes'])
+        conflict = conflict and RECORD_GROUP not in columns
         note_col = columns[REPEAT if manual else '重复处理结果'] if conflict else link_col
         text = notes.get(note_col + index, '')
         saved_note = entry.get('edits', {}).get(str(position), {}).get('preserve_notes') and (
@@ -1122,7 +1178,7 @@ def verify_workbook(workbook, evidence_root, result, *, check_values=False):
     from workbook import (
         FILE_METRICS, INVOICE_SUMMARY_LAYOUT, MANUAL_LAYOUT, SHEET_NAMES,
         REVIEW_META_SHEET, SUMMARY_FILE_ROW, SUMMARY_TOTAL_ROW, UNCLASSIFIED, detail_records, file_counts, invoice_headers,
-        is_business_layout, record_id, screenshot_headers,
+        canonical_data, group_choices, is_business_layout, record_id, screenshot_headers,
         verify_dashboard,
     )
 
@@ -1177,6 +1233,9 @@ def verify_workbook(workbook, evidence_root, result, *, check_values=False):
                 or any(sheet.get('state', 'visible') != 'visible' for sheet in core_sheets)):
             raise ValueError('可见工作表不符合 Excel 设计')
         strings = shared_strings(archive_file)
+        expected_choices = {identifier: selected for identifier, _, selected in group_choices(canonical_data(result))}
+        if workbook_group_selections(archive_file, strings) != expected_choices:
+            raise ValueError('完成表的重复记录计入选择与结构化数据不符')
         expected_meta = {(kind, record): flags for kind, records in expected.items() for record, (entry, _, pos, _) in records.items()
                          if (flags := entry.get('edits', {}).get(str(pos), {}).get('unknown'))}
         if review_metadata(archive_file, strings) != expected_meta:

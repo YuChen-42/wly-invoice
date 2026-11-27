@@ -12,8 +12,8 @@ from xlsxwriter.utility import xl_col_to_name
 
 from invoice import MAIN_NS as S, REL_ID, review_metadata, safe_evidence, shared_strings, workbook_rows
 from workbook import (
-    BUSINESS_REVIEW_LAYOUT, CHECKBOX_INDEX, DETAIL_SHEETS, FILE_METRICS,
-    EDITABLE, IMAGE_TABLES, REVIEW, REVIEW_STATES, SHEET_NAMES, UNCLASSIFIED, VML_EXCEL,
+    BATCH_NUMBER, BUSINESS_REVIEW_LAYOUT, CHECKBOX_INDEX, DETAIL_SHEETS, FILE_METRICS,
+    EDITABLE, IMAGE_TABLES, INCLUDE, RECORD_GROUP, RECORD_LAYOUT, REVIEW, REVIEW_STATES, SHEET_NAMES, UNCLASSIFIED, VML_EXCEL,
     checkbox_fields, checkbox_value_column, invoice_headers, screenshot_headers,
 )
 
@@ -112,6 +112,9 @@ class Sheet:
             return
         identity = '来源文件编号' if kind == 'unclassified' else '记录编号'
         headers = HEADERS[kind]
+        if kind != 'unclassified' and BATCH_NUMBER in self.columns:
+            header_fn = invoice_headers if kind == 'invoice' else screenshot_headers
+            headers = header_fn(RECORD_LAYOUT, True)
         require(tuple(self.rows.get(1, {}).get(xl_col_to_name(i)) for i in range(len(headers))) == headers,
                 f'{TABLES[kind]} 的工作表列结构无效')
         id_column = self.columns[identity]
@@ -140,7 +143,8 @@ class Sheet:
                 indices.add(position)
                 for field in checkbox_fields(kind):
                     target = self.columns[checkbox_value_column(field)] + str(position)
-                    require(controls.get(self.columns[field] + str(index)) == target
+                    grouped = field == INCLUDE and RECORD_GROUP in self.columns and self.get(index, RECORD_GROUP)
+                    require(controls.get(self.columns[field] + str(index)) == (None if grouped else target)
                             and self.cells[target].get('t') == 'b', '历史复选框链接无效')
 
     def get(self, index, field):
@@ -313,6 +317,8 @@ def preserve_cell_styles(previous, data):
         for old_row, identifier in old.records.items():
             new_row = indexes[identifier]
             for field in (*EDITABLE[kind], REVIEW):
+                if field == INCLUDE and RECORD_GROUP in new.columns and new.get(new_row, RECORD_GROUP):
+                    continue
                 old_cell = old.cells.get(old.columns[field] + str(old_row))
                 new_cell = new.cells.get(new.columns[field] + str(new_row))
                 if old_cell is not None and new_cell is not None and old_cell.get('s') is not None:

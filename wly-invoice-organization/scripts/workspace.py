@@ -118,7 +118,8 @@ def start(args):
             if run.is_dir() and not any(run.iterdir()):
                 run.rmdir()
             details = json.dumps(failures, ensure_ascii=False) if failures else ''
-            raise ValueError(' '.join(filter(None, (result.stderr.strip(), details))))
+            stderr = result.stderr.strip().removeprefix('发票整理失败: ')
+            raise ValueError(' '.join(filter(None, (stderr, details))))
         if failures:
             save_json(run / 'copy_failures.json', failures)
         return {**json.loads(result.stdout), 'python': str(python), 'run': str(run), 'output': str(output),
@@ -191,7 +192,7 @@ def begin_full(args, source, output):
     result = scan(args, managed=managed)
     if not result['files']:
         manifest.unlink()
-        raise ValueError(f'没有待处理文件：{source}')
+        return {**result, 'stage': 'no_pending_files', 'status': 'no_pending_files', 'source_count': 0}
     return {**result, 'stage': 'classify'}
 
 
@@ -259,16 +260,18 @@ def verify_page(staging, workbook, result, *, canonical=None):
 
 def render_full(args, result, staging, output):
     from invoice_data import write_snapshot
-    from workbook import BUSINESS_REVIEW_LAYOUT, canonical_data, render_workbook
+    from record_duplicates import assign_records
+    from workbook import RECORD_LAYOUT, canonical_data, render_workbook
 
     managed = result['managed']
     parse_batch(args, result)
     result.update(workbook_name=WORKBOOK, evidence_dir=EVIDENCE, evidence_kinds=EVIDENCE_KINDS,
-                  review_directory=REVIEW, layout_version=BUSINESS_REVIEW_LAYOUT, phase='final')
+                  review_directory=REVIEW, layout_version=RECORD_LAYOUT, phase='final')
     manifest = read_json(args.run / 'manifest.json')
     verify_sources(manifest, result)
     archive(result, staging)
     result['groups'] = duplicate_groups(result['files'])
+    assign_records(result)
     canonical = canonical_data(result)
     workbook = render_workbook(canonical, staging)
     verify_groups(result)
@@ -290,7 +293,7 @@ def render_full(args, result, staging, output):
     result['committed_hash'] = sha256(workbook).hexdigest()
     write_snapshot(staging, result, result['committed_hash'])
     bundle_review_workbench(staging, canonical, workbook, directory=REVIEW, workbook_name=WORKBOOK)
-    verify_page(staging, workbook, result)
+    verify_page(staging, workbook, result, canonical=canonical)
     verify_sources(manifest, result)
     save_json(args.run / 'result.json', result)
 

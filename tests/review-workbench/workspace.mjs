@@ -26,26 +26,25 @@ run = task / (RUN if full else INCREMENTAL_RUN)
 source = task / (FULL if full else INCREMENTAL)
 for folder in (root / '.venv', task / FULL, task / INCREMENTAL, task / OUTPUT):
     folder.mkdir(parents=True, exist_ok=True)
+screen = {'platform': '淘宝', 'orders': [
+    {'amount': 32, 'merchant': '旧店铺', 'products': ['旧订单'], 'boundary': '20-50'},
+    {'amount': 29, 'merchant': '第二家店铺', 'products': ['旧订单二'], 'boundary': '60-90'},
+]}
 if full:
     Image.new('RGB', (70, 150), (50, 150, 210)).save(source / '订单.png')
-    data = {'platform': '淘宝', 'orders': [
-        {'amount': 32, 'merchant': '旧店铺', 'products': ['旧订单'], 'boundary': '20-50'},
-        {'amount': 29, 'merchant': '第二家店铺', 'products': ['旧订单二'], 'boundary': '60-90'},
-    ]}
-    kind = 'screenshot'
 else:
     sample = Path(sys.argv[1]).parent / 'assets/invoice-templates/electronic-ordinary-invoice/sample-redacted.pdf'
     shutil.copyfile(sample, source / '新增发票.pdf')
-    data = {'number': '00012', 'items': ['办公用品'], 'amount': 105}
-    kind = 'invoice'
+    shutil.copyfile(task / FULL / '订单.png', source / '重复.png')
 
 manifest = begin_run(Namespace(mode=mode, input=source, run=run, workspace_root=root, replace_full=False))
-source_id = manifest['files'][0]['id']
 classification = run / 'classification.json'
 parsed = run / 'parsed.json'
-save_json(classification, {source_id: {'kind': kind}})
+files = manifest['files']
+save_json(classification, {item['id']: {'kind': 'invoice' if item['ext'] == '.pdf' else 'screenshot'} for item in files})
 prepare(Namespace(run=run, classification=classification))
-save_json(parsed, {source_id: data})
+invoice = {'number': '00012', 'items': ['办公用品'], 'amount': 105}
+save_json(parsed, {item['id']: invoice if item['ext'] == '.pdf' else screen for item in files})
 print(commit_run(Namespace(run=run, parsed=parsed))['workbook'])
 `;
 function run(mode) {
@@ -75,15 +74,61 @@ try {
 
   assert.equal(run("incremental"), workbook);
   await page.reload();
-  await progress(3, 1, 2);
+  await progress(5, 1, 4);
   await waitText("#record-id", "IMG-001-02");
   assert.equal(await page.locator("#field-merchant").inputValue(), "待提交草稿");
   await page.locator("#search").fill("00012");
   await page.locator('[data-key="invoice:INV-002"]').click();
   await waitText("#record-state", "未审核");
   await page.waitForFunction(() => document.querySelector("#preview-media img")?.src.includes("/preview/SRC-002/"));
+  await waitText("#fields", "录入批次 第2批");
+  const selectRow = async id => {
+    await page.locator("#search").fill(id);
+    await page.locator(`[data-key="screenshot:${id}"]`).click();
+    await waitText("#record-id", id);
+  };
+  await selectRow("IMG-003-01");
+  const choice = page.locator("#duplicate-inclusion");
+  assert.equal(await choice.inputValue(), "IMG-001-01");
+  await choice.selectOption("IMG-003-01");
+  await waitText("#save-status", "计入选择已保存");
+  await selectRow("IMG-001-01");
+  await waitText("#fields", "录入批次 第1批");
+  assert.equal(await choice.inputValue(), "IMG-003-01");
+  await selectRow("IMG-003-02");
+  await choice.selectOption("全部不计入");
+  await waitText("#save-status", "计入选择已保存");
+  await page.reload();
+  await progress(5, 1, 4);
+  assert.equal(await choice.inputValue(), "全部不计入");
+  assert.equal(run("incremental"), workbook);
+  await page.reload();
+  await progress(8, 1, 7);
+  assert.equal(await choice.inputValue(), "全部不计入");
+  await selectRow("IMG-005-01");
+  await waitText("#fields", "录入批次 第3批");
+  assert.equal(await choice.inputValue(), "IMG-003-01");
+  for (let passed = 2; passed <= 8; passed++) {
+    await page.locator("#confirm").click();
+    await progress(8, passed, 8 - passed);
+  }
+  const exported = page.waitForEvent("download");
+  await page.locator("#export").click();
+  const copy = join(root, "审核结果.xlsx");
+  await (await exported).saveAs(copy);
+  const importer = await browser.newPage({ offline: true });
+  await importer.goto(new URL("index.html", entry).href);
+  await importer.locator("#workbook-input").setInputFiles(copy);
+  await importer.waitForFunction(() => document.querySelector("#progress")?.textContent.includes("共 8 · 已通过 8"));
+  await importer.locator("#search").fill("IMG-003-01");
+  await importer.locator('[data-key="screenshot:IMG-003-01"]').click();
+  assert.equal(await importer.locator("#duplicate-inclusion").inputValue(), "IMG-003-01");
+  assert.match(await importer.locator("#fields").textContent(), /第2批/);
+  await importer.locator("#search").fill("IMG-001-02");
+  await importer.locator('[data-key="screenshot:IMG-001-02"]').click();
+  assert.equal(await importer.locator("#duplicate-inclusion").inputValue(), "全部不计入");
   assert.deepEqual(errors, []);
-  console.log("通过：增量补录后按记录 ID 继承本地审核结论及草稿，新增发票待审核并可搜索及离线预览");
+  console.log("通过：补录后继承审核和草稿，双入口显示录入批次，切换计入记录及全部排除可保存、导出并重新导入");
 } finally {
   await browser?.close();
   await rm(root, { recursive: true, force: true });
