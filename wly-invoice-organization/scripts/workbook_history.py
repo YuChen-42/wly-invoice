@@ -12,8 +12,9 @@ from xlsxwriter.utility import xl_col_to_name
 
 from invoice import MAIN_NS as S, REL_ID, review_metadata, safe_evidence, shared_strings, workbook_rows
 from workbook import (
-    BATCH_NUMBER, BUSINESS_REVIEW_LAYOUT, CHECKBOX_INDEX, DETAIL_SHEETS, FILE_METRICS,
-    EDITABLE, IMAGE_TABLES, INCLUDE, RECORD_GROUP, RECORD_LAYOUT, REVIEW, REVIEW_STATES, SHEET_NAMES, UNCLASSIFIED, VML_EXCEL,
+    BATCH_NUMBER, BUSINESS_REVIEW_LAYOUT, BUYER_LAYOUT, CHECKBOX_INDEX, DETAIL_SHEETS, FILE_METRICS,
+    EDITABLE, IMAGE_TABLES, INCLUDE, INCLUSION_VALUE, RECORD_GROUP, RECORD_LAYOUT, REVIEW, REVIEW_STATES, SHEET_NAMES,
+    UNCLASSIFIED, VML_EXCEL,
     checkbox_fields, checkbox_value_column, invoice_headers, screenshot_headers,
 )
 
@@ -114,7 +115,7 @@ class Sheet:
         headers = HEADERS[kind]
         if kind != 'unclassified' and BATCH_NUMBER in self.columns:
             header_fn = invoice_headers if kind == 'invoice' else screenshot_headers
-            headers = header_fn(RECORD_LAYOUT, True)
+            headers = header_fn(BUYER_LAYOUT if INCLUSION_VALUE in self.columns else RECORD_LAYOUT, True)
         require(tuple(self.rows.get(1, {}).get(xl_col_to_name(i)) for i in range(len(headers))) == headers,
                 f'{TABLES[kind]} 的工作表列结构无效')
         id_column = self.columns[identity]
@@ -317,6 +318,8 @@ def preserve_cell_styles(previous, data):
         for old_row, identifier in old.records.items():
             new_row = indexes[identifier]
             for field in (*EDITABLE[kind], REVIEW):
+                if field not in old.columns or field not in new.columns:
+                    continue
                 if field == INCLUDE and RECORD_GROUP in new.columns and new.get(new_row, RECORD_GROUP):
                     continue
                 old_cell = old.cells.get(old.columns[field] + str(old_row))

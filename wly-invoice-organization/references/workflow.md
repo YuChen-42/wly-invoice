@@ -119,7 +119,7 @@ PDF、TIFF 和 HEIF 的转换预览保存在 `审核页面/preview/`。OFD 原�
 
 `classification.json` 以来源文件 ID 为键。PDF 和 OFD 支持 `invoice` 或 `unclassified`。图片另支持 `screenshot` 或 `nonstandard`。无法分类时填简短原因。缺少分类或分类条目无效时，该候选进入待分类归档。
 
-普通发票和机票行程单统一分类为 `invoice`，再按[发票规则](invoice-rules.md)核验各自的 `number`、`items`、`amount`。
+普通发票和机票行程单统一分类为 `invoice`，再按[发票规则](invoice-rules.md)核验各自的 `number`、`items`、`amount`、`buyer`。
 
 ```json
 {
@@ -130,7 +130,7 @@ PDF、TIFF 和 HEIF 的转换预览保存在 `审核页面/preview/`。OFD 原�
 }
 ```
 
-`parsed.json` 填入 `prepare` 中已分配解析通道的来源。标准截图和非标准图片提供 `platform`、`orders`，发票提供 `number`、`items`、`amount` 和 `business_type`。每个确定的业务单元提供 `amount`、`business_type` 和可辨认的 `boundary`。边界可以用原图像素范围，如 `80-244`。金额可以是 JSON 数字、十进制定点字符串或 `null`，发票号码用字符串保留前导零。未知字段填 `null`，可加 `reason`。业务明确但整张图无法确认拆分时用 `orders: null`，部分不清在数组对应位置用 `null` 占位。非标准图片读出零条临时使用 `orders: []` 和原因，脚本随后移入待分类。
+`parsed.json` 填入 `prepare` 中已分配解析通道的来源。标准截图和非标准图片提供 `platform`、`orders`，发票提供 `number`、`items`、`amount`、`buyer` 和 `business_type`。购买方名称使用字符串或 `null`。每个确定的业务单元提供 `amount`、`business_type` 和可辨认的 `boundary`。边界可以用原图像素范围，如 `80-244`。金额可以是 JSON 数字、十进制定点字符串或 `null`，发票号码用字符串保留前导零。未知字段填 `null`，可加 `reason`。业务明确但整张图无法确认拆分时用 `orders: null`，部分不清在数组对应位置用 `null` 占位。非标准图片读出零条临时使用 `orders: []` 和原因，脚本随后移入待分类。
 
 已确认的截图订单可提供 `merchant`（卡片标题区的店铺或服务名称）和 `products`（按画面顺序排列的商品名称字符串列表）。可确认几个商品就填写几个。名称无法确认时将对应字段设为 `null` 或省略，工作簿留空。
 
@@ -150,6 +150,7 @@ PDF、TIFF 和 HEIF 的转换预览保存在 `审核页面/preview/`。OFD 原�
     "number": "00123456789012345678",
     "items": ["文具", "办公耗材"],
     "amount": "125.30",
+    "buyer": "示例采购单位",
     "business_type": "商品采购"
   },
   "SRC-003": {

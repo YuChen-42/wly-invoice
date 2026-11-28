@@ -19,7 +19,7 @@ from invoice import (
 from invoice_data import SNAPSHOT, read_snapshot, write_snapshot
 from record_duplicates import assign_records, previous_batch
 from review_workbench import read_preloaded
-from workbook import RECORD_LAYOUT, canonical_data, render_workbook
+from workbook import BUYER_LAYOUT, canonical_data, render_workbook
 from workbook_history import preserve_cell_styles
 from workspace import (
     EVIDENCE, EVIDENCE_KINDS, LAYOUTS, PROCESSED, REVIEW, VERSIONS, WORKBOOK,
@@ -123,7 +123,7 @@ def prepare_batch(args, manifest):
     batch = fresh_folder(args.run / BATCH_FOLDER)
     result = read_json(args.run / 'prepared.json')
     parse_batch(args, result, manifest['managed']['next_nonstandard'])
-    result.update(evidence_dir=EVIDENCE, evidence_kinds=EVIDENCE_KINDS, layout_version=RECORD_LAYOUT)
+    result.update(evidence_dir=EVIDENCE, evidence_kinds=EVIDENCE_KINDS, layout_version=BUYER_LAYOUT)
     verify_sources(manifest, result)
     for entry in result['files']:
         entry['incremental_batch'] = manifest['managed']['batch']

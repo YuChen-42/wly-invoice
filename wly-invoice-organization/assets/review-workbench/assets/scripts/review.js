@@ -19,11 +19,13 @@ globalThis.Review = (() => {
       { id: "number", header: "发票号码", baseline: "初始号码" },
       { id: "items", header: "项目名称", baseline: "初始项目", multiline: true },
       { id: "total", header: "价税合计（小写）", baseline: "初始合计", money: true },
+      { id: "buyer", header: "购买方名称", baseline: "初始购买方名称", optional: true },
     ],
     nonstandard: imageFields,
   };
   const sheetNames = { screenshot: "截图订单明细", invoice: "标准发票明细", nonstandard: "非标准图片明细" };
   const isImageOrder = kind => fields[kind] === imageFields;
+  const recordFields = ({ kind, excel }) => fields[kind].filter(field => !field.optional || excel?.cells?.[field.id]);
   const groupKey = record => isImageOrder(record.kind) ? `${record.kind}:${record.source}` : record.key;
   const noInclusion = "全部不计入";
   const historicalInclusion = "保留历史计入";
@@ -109,13 +111,13 @@ globalThis.Review = (() => {
     const { values, unknown } = record.draft;
     const checked = {};
     let edited = false;
-    for (const field of fields[record.kind]) {
+    for (const field of recordFields(record)) {
       const value = values[field.id];
       if (unknown.includes(field.id)) {
         checked[field.id] = "";
         continue;
       }
-      if (!value) throw new Error(`请填写「${field.header}」，或标记为源文件无法确定。`);
+      if (!value && !field.optional) throw new Error(`请填写「${field.header}」，或标记为源文件无法确定。`);
       if (value.length > 32767) throw new Error(`「${field.header}」超过 Excel 的单元格字符上限。`);
       if (field.money && !validMoney(value)) {
         throw new Error(`「${field.header}」需为最多 13 位整数和两位小数的金额。`);
@@ -130,7 +132,7 @@ globalThis.Review = (() => {
   function reject(record) {
     const { values, unknown } = record.draft;
     const checked = { ...values };
-    for (const field of fields[record.kind]) {
+    for (const field of recordFields(record)) {
       const value = values[field.id];
       if (value.length > 32767) throw new Error(`「${field.header}」超过 Excel 的单元格字符上限。`);
       if (field.money && validMoney(value)) checked[field.id] = decimal(value);
@@ -155,7 +157,7 @@ globalThis.Review = (() => {
   }
 
   return {
-    states, legacyStates, pending, rejected, passed, category, statusHeader, fields, sheetNames, isImageOrder, groupKey,
+    states, legacyStates, pending, rejected, passed, category, statusHeader, fields, recordFields, sheetNames, isImageOrder, groupKey,
     decimal, validMoney, textValue,
     snapshot, recordInfo, update, changed, confirm, reject, reset, next,
     noInclusion, historicalInclusion, batchPattern, duplicateGroups, inclusionChoice,

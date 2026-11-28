@@ -137,9 +137,10 @@ def review_payload(canonical, workbook, output, workbook_name, *, previous=None,
 def review_records(canonical):
     records = []
     for kind, rows in canonical['records'].items():
-        fields = REVIEW_FIELDS[kind]
         for record in rows:
             cells, entry = record['cells'], record['entry']
+            fields = {field: header for field, header in REVIEW_FIELDS[kind].items()
+                      if field in record['excel']['cells']}
             path = record['source']['path']
             records.append({
                 'key': f"{kind}:{cells['记录编号']}",

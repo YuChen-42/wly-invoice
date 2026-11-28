@@ -43,7 +43,7 @@ parsed = run / 'parsed.json'
 files = manifest['files']
 save_json(classification, {item['id']: {'kind': 'invoice' if item['ext'] == '.pdf' else 'screenshot'} for item in files})
 prepare(Namespace(run=run, classification=classification))
-invoice = {'number': '00012', 'items': ['办公用品'], 'amount': 105}
+invoice = {'number': '00012', 'items': ['办公用品'], 'amount': 105, 'buyer': '验收购买单位'}
 save_json(parsed, {item['id']: invoice if item['ext'] == '.pdf' else screen for item in files})
 print(commit_run(Namespace(run=run, parsed=parsed))['workbook'])
 `;
@@ -82,6 +82,9 @@ try {
   await waitText("#record-state", "未审核");
   await page.waitForFunction(() => document.querySelector("#preview-media img")?.src.includes("/preview/SRC-002/"));
   await waitText("#fields", "录入批次 第2批");
+  assert.equal(await page.locator("#field-buyer").inputValue(), "验收购买单位");
+  await page.locator("#field-buyer").fill("复核购买单位");
+  await waitText("#save-status", "草稿已保存");
   const selectRow = async id => {
     await page.locator("#search").fill(id);
     await page.locator(`[data-key="screenshot:${id}"]`).click();
@@ -120,6 +123,9 @@ try {
   await importer.goto(new URL("index.html", entry).href);
   await importer.locator("#workbook-input").setInputFiles(copy);
   await importer.waitForFunction(() => document.querySelector("#progress")?.textContent.includes("共 8 · 已通过 8"));
+  await importer.locator("#search").fill("复核购买单位");
+  await importer.locator('[data-key="invoice:INV-002"]').click();
+  assert.equal(await importer.locator("#field-buyer").inputValue(), "复核购买单位");
   await importer.locator("#search").fill("IMG-003-01");
   await importer.locator('[data-key="screenshot:IMG-003-01"]').click();
   assert.equal(await importer.locator("#duplicate-inclusion").inputValue(), "IMG-003-01");

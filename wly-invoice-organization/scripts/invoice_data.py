@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 import re
 
 from invoice import PARSE_KINDS, read_json, save_json
-from workbook import BUSINESS_REVIEW_LAYOUT, RECORD_LAYOUT, detail_records, record_id
+from workbook import BUSINESS_REVIEW_LAYOUT, BUYER_LAYOUT, RECORD_LAYOUT, detail_records, record_id
 
 
 SNAPSHOT = '.invoice-data.json'
@@ -40,7 +40,7 @@ def read_snapshot(path):
     data = document['data']
     if (document.get('schema') != SCHEMA or not SHA256.fullmatch(document['workbook_sha256'])
             or document['data_sha256'] != checksum(data)
-            or data['layout_version'] not in (BUSINESS_REVIEW_LAYOUT, RECORD_LAYOUT)):
+            or data['layout_version'] not in (BUSINESS_REVIEW_LAYOUT, RECORD_LAYOUT, BUYER_LAYOUT)):
         raise ValueError(f'历史快照版本或完整性校验失败：{path}')
     current = data['layout_version'] >= RECORD_LAYOUT
     if current and (type(data['last_batch']) is not int or data['last_batch'] < 0):

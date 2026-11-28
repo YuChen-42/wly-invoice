@@ -311,6 +311,14 @@ def parse_invoice(entry, record):
     total = amount(required(record, 'amount'))
     entry.update(number=number, items=items, amount=total,
                  business_type=business_type(entry, record.get('business_type'), '发票'))
+    if 'buyer' in record:
+        try:
+            entry['buyer'] = label(record['buyer'], '购买方名称')
+        except ValueError as error:
+            entry['buyer'] = None
+            entry['issues'].append(str(error))
+        if entry['buyer'] is None:
+            entry['issues'].append('购买方名称待人工核实')
     if reason:
         entry['issues'].append(reason)
     for key, field in [('number', '发票号码'), ('items', '项目名称'), ('amount', '价税合计')]:
@@ -867,7 +875,8 @@ def previous_workbook_edits(path, files, *, strict=False):
                     if status not in REVIEW_STATES:
                         raise ValueError(f'{identifier} 的历史审核状态无效')
                     unknown = metadata.pop((kind, identifier), None)
-                    blank = [field for field, name in REVIEW_FIELDS[kind].items() if row.get(cols[name]) is None]
+                    blank = [field for field, name in REVIEW_FIELDS[kind].items()
+                             if name in cols and row.get(cols[name]) is None]
                     if unknown is None:
                         unknown = blank if status in REVIEW_STATES[3:5] else []
                     if not set(unknown) <= set(blank):
@@ -962,7 +971,8 @@ def previous_evidence_rows(path, doc, rows, cols, rels, kind, entries):
 
 def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, layout_version, *, check_values=False):
     from workbook import (
-        BATCH_NUMBER, DUPLICATE_ISSUE, EDITABLE, INCLUDE, INVOICE_BASELINE, INVOICE_CHECKBOX, INVOICE_SOURCE, RECORD_GROUP, REPEAT,
+        BATCH_NUMBER, BUYER, DUPLICATE_ISSUE, EDITABLE, GROUP_CHECK_OFF, GROUP_CHECK_ON, INCLUDE, INCLUSION_VALUE,
+        INVOICE_BASELINE, INVOICE_CHECKBOX, INVOICE_SOURCE, RECORD_GROUP, REPEAT,
         REVIEW, ROW_KEY, SCREEN_ORDER_NAMES, STATES, checkbox_fields, checkbox_value_column,
         detail_data, detail_formulas, review_states, screenshot_order_names, source_key,
     )
@@ -985,7 +995,7 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, la
     if pane is None or pane.get('state') != 'frozen' or pane.get('ySplit') != '1':
         raise ValueError(f'{kind} 上未冻结首行')
     if manual:
-        visible = headers.index('源文件') + 1 + sum(field in columns for field in (REVIEW, BATCH_NUMBER, DUPLICATE_ISSUE))
+        visible = headers.index('源文件') + 1 + sum(field in columns for field in (REVIEW, BATCH_NUMBER, DUPLICATE_ISSUE, BUYER))
         hidden = {index for col in doc.findall(f'{MAIN_NS}cols/{MAIN_NS}col') if col.get('hidden') == '1'
                   for index in range(int(col.attrib['min']), int(col.attrib['max']) + 1)}
         if (pane.get('xSplit') != '1' or hidden.intersection(range(1, visible + 1))
@@ -1095,18 +1105,27 @@ def verify_detail(archive, sheet, doc, rows, headers, kind, groups, expected, la
             for field in checkbox_fields(kind):
                 address = columns[field] + index
                 checkbox = cells.get(address)
-                if (checkbox is None or checkbox.get('t') != 'b'
-                        or checkbox.find(f'{MAIN_NS}f') is None or checkbox.findtext(f'{MAIN_NS}v') not in ('0', '1')):
-                    raise ValueError(f'{record_id} 缺少 {field} 的 Boolean 复选框值')
+                grouped = field == INCLUDE and data.get(RECORD_GROUP)
+                read_only = grouped and INCLUSION_VALUE in columns
+                cell_type = 'str' if read_only else 'b'
+                values = (GROUP_CHECK_OFF, GROUP_CHECK_ON) if read_only else ('0', '1')
+                if (checkbox is None or checkbox.get('t') != cell_type
+                        or checkbox.find(f'{MAIN_NS}f') is None or checkbox.findtext(f'{MAIN_NS}v') not in values):
+                    raise ValueError(f'{record_id} 缺少有效的 {field} 勾选状态')
                 col, storage_row = checkbox_storage_cell(row, sheet_columns, field)
-                if field != INCLUDE or not data.get(RECORD_GROUP):
+                if not grouped:
                     expected_controls[address] = col + storage_row
                 stored = prior_cell(rows.get(storage_row, {}), cells, col, storage_row, boolean=True)
-                if check_values and (stored != data[field] or (row.get(columns[field]) == '1') != data[field]):
+                if check_values and (stored != data[field] or (row.get(columns[field]) == values[1]) != data[field]):
                     raise ValueError(f'{record_id} 的 {field} 与结构化数据不符')
                 baseline = EDITABLE[kind][field]
                 if prior_cell(row, cells, columns[baseline], index, boolean=True) != data[baseline]:
                     raise ValueError(f'{record_id} 的 {field} 初始值不符')
+            if INCLUSION_VALUE in columns:
+                effective = cells.get(columns[INCLUSION_VALUE] + index)
+                if (effective is None or effective.get('t') != 'b' or effective.find(f'{MAIN_NS}f') is None
+                        or effective.findtext(f'{MAIN_NS}v') != str(int(data[INCLUDE]))):
+                    raise ValueError(f'{record_id} 的计入统计值与结构化数据不符')
             for field in formulas:
                 cell = cells.get(columns[field] + index)
                 if cell is None or cell.find(f'{MAIN_NS}f') is None:

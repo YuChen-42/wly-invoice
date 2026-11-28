@@ -9,7 +9,7 @@ from business import BUSINESS_TYPE, IMAGE_KINDS
 from invoice import digest, duplicate_groups, row_count, safe_evidence, sheet_notes, sheet_relationships, verify_groups
 from invoice_data import SNAPSHOT, read_snapshot
 from workbook import (
-    BATCH_NUMBER, BUSINESS_REVIEW_LAYOUT, DUPLICATE_ISSUE, EDITABLE, INCLUDE, RECORD_GROUP,
+    BATCH_NUMBER, BUSINESS_REVIEW_LAYOUT, BUYER_BASELINE, BUYER_LAYOUT, DUPLICATE_ISSUE, EDITABLE, INCLUDE, RECORD_GROUP,
     RECORD_LAYOUT, REPEAT, ROW_KEY, UNKNOWN_BATCH, canonical_data, file_flags,
 )
 from workbook_history import Workbook
@@ -30,6 +30,8 @@ def validate_history(book, result, output):
                     or old['evidence'] != record['source']['path']):
                 raise ValueError(f'完成表记录 {identifier} 的来源与历史快照不符')
             immutable = [ROW_KEY, *EDITABLE[kind].values()]
+            if kind == 'invoice' and result['layout_version'] < BUYER_LAYOUT:
+                immutable.remove(BUYER_BASELINE)
             if result['layout_version'] >= RECORD_LAYOUT:
                 immutable += [BATCH_NUMBER, RECORD_GROUP, DUPLICATE_ISSUE]
             if kind in IMAGE_KINDS:
@@ -142,6 +144,8 @@ def recover_history(book, workbook, output, full_input, evidence_dir, evidence_k
             if kind == 'invoice':
                 entry.update(number=cells[fields['发票号码']], items=(cells[fields['项目名称']] or '').split('\n') or None,
                              amount=cells[fields['价税合计（小写）']], business_type=cells[fields[BUSINESS_TYPE]])
+                if BUYER_BASELINE in cells:
+                    entry['buyer'] = cells[BUYER_BASELINE]
                 entry['identities'] = [[identifier, cells[ROW_KEY]]]
                 recover_record(entry, 1, cells)
             else:
@@ -210,7 +214,8 @@ def recover_history(book, workbook, output, full_input, evidence_dir, evidence_k
         for record in record_groups.values():
             record['sources'] = [sources[source]['path'] for source in record['sources']]
             record['record_count'] = len(record['members'])
-        result.update(layout_version=RECORD_LAYOUT, groups=duplicate_groups(files),
+        result.update(layout_version=BUYER_LAYOUT if BUYER_BASELINE in book.sheets['invoice'].columns else RECORD_LAYOUT,
+                      groups=duplicate_groups(files),
                       last_batch=max((entry.get('batch_number', 0) for entry in files), default=0),
                       last_record_group=max((int(group[4:]) for group in record_groups), default=0),
                       record_groups=list(record_groups.values()))

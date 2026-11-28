@@ -10,7 +10,7 @@ globalThis.ReviewWorkbook = (() => {
   const META = "_HTML_Review";
   const META_VERSION = "1";
   const META_HEADERS = ["工作表类型", "记录编号", "无法确定字段"];
-  const { statusHeader, states, legacyStates, pending, rejected, fields, sheetNames, isImageOrder, groupKey } = Review;
+  const { statusHeader, states, legacyStates, pending, rejected, fields, recordFields, sheetNames, isImageOrder, groupKey } = Review;
   const names = ["统计总览", sheetNames.screenshot, sheetNames.invoice, "待分类文件"];
   const groupHeaderRow = 41;
 
@@ -192,7 +192,8 @@ globalThis.ReviewWorkbook = (() => {
       check(!headers.has(value), `「${name}」的表头「${value}」重复。`);
       headers.set(value, col);
     }
-    const required = ["记录编号", "源文件", statusHeader, ...fields[kind].flatMap(field => [field.header, field.baseline])];
+    const activeFields = fields[kind].filter(field => !field.optional || headers.has(field.header) || headers.has(field.baseline));
+    const required = ["记录编号", "源文件", statusHeader, ...activeFields.flatMap(field => [field.header, field.baseline])];
     const imageOrder = isImageOrder(kind);
     if (imageOrder) required.push("来源文件编号", "订单拆分状态");
     for (const header of required) check(headers.has(header), `「${name}」缺少「${header}」列。`);
@@ -228,7 +229,7 @@ globalThis.ReviewWorkbook = (() => {
       const status = value(statusHeader);
       check(states.includes(status), `「${name}」的 ${id} 有无效的人工审核情况。`);
       const original = {}, values = {};
-      for (const field of fields[kind]) {
+      for (const field of activeFields) {
         original[field.id] = value(field.baseline, field.money);
         values[field.id] = cellValue(get(field.header), strings, field.header, field.money,
           status === pending || status === rejected);
@@ -254,7 +255,7 @@ globalThis.ReviewWorkbook = (() => {
           if (selection.value !== Review.historicalInclusion) included = selection.value === id;
         }
       }
-      const targets = [...fields[kind], { id: "status", header: statusHeader }, { id: "id", header: "记录编号" }];
+      const targets = [...activeFields, { id: "status", header: statusHeader }, { id: "id", header: "记录编号" }];
       const excel = {
         sheet: name, row: index,
         cells: Object.fromEntries(targets.map(field => [field.id, headers.get(field.header) + index])),
@@ -294,7 +295,7 @@ globalThis.ReviewWorkbook = (() => {
       const record = all.get(key);
       const unknown = flags.split(",");
       check(record && !unknowns.has(key) && new Set(unknown).size === unknown.length
-        && unknown.every(flag => fields[kind].some(field => field.id === flag) && !record.values[flag]),
+        && unknown.every(flag => Object.hasOwn(record.values, flag) && !record.values[flag]),
       `审核元数据中 ${id || "无编号记录"} 的无法确定标记无效。`);
       unknowns.set(key, unknown);
     }
@@ -471,7 +472,7 @@ globalThis.ReviewWorkbook = (() => {
         const mapped = record.excel;
         check(mapped?.sheet === original.sheet && mapped.row === original.row
           && Object.entries(original.cells).every(([field, address]) => mapped.cells?.[field] === address)
-          && fields[kind].every(field => record.original[field.id] === base.original[field.id]),
+          && recordFields(base.details).every(field => record.original[field.id] === base.original[field.id]),
         `记录 ${record.id} 的来源或 Excel 定位与原工作簿不匹配。`);
         const status = record.draft.status;
         if (status !== rejected && status !== Review.confirm(record).status) {
@@ -479,17 +480,23 @@ globalThis.ReviewWorkbook = (() => {
         }
         const { row, cells, index: rowNumber } = sheet.cellsById.get(base.details.id);
         if (base.details.duplicateGroup && typeof record.included === "boolean") {
-          const column = sheet.headers.get("是否计入");
-          const cell = cells.get(column);
-          const cache = child(cell, "v");
-          check(child(cell, "f") && cache && cell.getAttribute("t") === "b", "重复记录缺少计入公式。");
-          const value = record.included ? "1" : "0";
-          if (cache.textContent !== value) {
-            cellsChanged.push([base.details.id, column, cell.cloneNode(true), true]);
-            cache.textContent = value;
+          const effective = sheet.headers.has("计入统计值");
+          const boolean = record.included ? "1" : "0";
+          const outputs = effective
+            ? [["是否计入", "str", record.included ? "☑" : "☐"], ["计入统计值", "b", boolean]]
+            : [["是否计入", "b", boolean]];
+          for (const [header, type, value] of outputs) {
+            const column = sheet.headers.get(header);
+            const cell = cells.get(column);
+            const cache = child(cell, "v");
+            check(child(cell, "f") && cache && cell.getAttribute("t") === type, "重复记录缺少计入公式。");
+            if (cache.textContent !== value) {
+              cellsChanged.push([base.details.id, column, cell.cloneNode(true), true]);
+              cache.textContent = value;
+            }
           }
         }
-        const resultFields = [...fields[kind], { id: "status", header: statusHeader }];
+        const resultFields = [...recordFields(base.details), { id: "status", header: statusHeader }];
         for (const { id, header, money } of resultFields) {
           const value = id === "status" ? record.draft.status : record.draft.values[id];
           const column = sheet.headers.get(header);
@@ -582,7 +589,7 @@ globalThis.ReviewWorkbook = (() => {
         && record.duplicateIssue === original.duplicateIssue && record.included === expected.included
         && record.draft.status === expected.draft.status
         && same([...record.draft.unknown].sort(), [...expected.draft.unknown].sort())
-        && fields[record.kind].every(field => record.original[field.id] === original.original[field.id]
+        && recordFields(original).every(field => record.original[field.id] === original.original[field.id]
           && record.draft.values[field.id] === expected.draft.values[field.id]),
       `导出后的记录 ${record.id} 未通过完整性检查。`);
     }

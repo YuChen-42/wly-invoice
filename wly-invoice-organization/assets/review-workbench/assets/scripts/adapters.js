@@ -47,7 +47,7 @@ async function PreloadedDataAdapter(payload, workbook) {
     const { key, id, kind, source, sourceId, target, split, excel, status, unknown,
       batch = null, duplicateGroup = null, duplicateIssue = null, included = null } = item;
     const sourceFile = assets.get(sourceId);
-    const fields = Object.hasOwn(Review.fields, kind) ? Review.fields[kind] : null;
+    const fields = Object.hasOwn(Review.fields, kind) ? Review.recordFields({ kind, excel }) : null;
     check(fields && typeof id === "string" && id && key === `${kind}:${id}` && !keys.has(key)
       && typeof source === "string" && source && sourceFile && typeof target === "string"
       && Review.states.includes(status) && Array.isArray(unknown) && new Set(unknown).size === unknown.length

@@ -61,7 +61,10 @@ globalThis.ReviewStorage = (() => {
           if (dataset?.schema === SCHEMA) prior.push([id, dataset]);
         }
         const inherited = await Promise.all(book.records.map(async record => {
-          const equal = (left, right) => Review.fields[record.kind].every(({ id }) => left[id] === right[id]);
+          const fields = Review.recordFields(record);
+          const equal = (left, right) => fields.every(({ id, optional }) =>
+            left[id] === right[id] || (optional && (left[id] ?? "") === right[id]));
+          const extend = saved => saved && Review.snapshot({ ...record.original, ...saved.values }, saved.unknown, saved.status);
           for (const [id] of prior) {
             const key = [id, record.key];
             const original = await get("original", key);
@@ -70,7 +73,7 @@ globalThis.ReviewStorage = (() => {
             if (base && (base.status !== record.draft.status || !equal(base.values, record.draft.values))) return {};
             if (!base && record.draft.status !== Review.pending) return {};
             const [draft, confirmed] = await Promise.all([get("draft", key), get("confirmed", key)]);
-            if (draft || confirmed) return { draft, confirmed };
+            if (draft || confirmed) return { draft: extend(draft), confirmed: extend(confirmed) };
           }
           return {};
         }));
@@ -124,7 +127,7 @@ globalThis.ReviewStorage = (() => {
       if (dataset?.schema !== SCHEMA) throw new Error("本地审核草稿版本不兼容。");
       restored.forEach(([original, confirmed, draft], index) => {
         const record = book.records[index];
-        if (!original || Review.fields[record.kind].some(field => original[field.id] !== record.original[field.id])) {
+        if (!original || Review.recordFields(record).some(field => original[field.id] !== record.original[field.id])) {
           throw new Error(`本地记录 ${record.id} 的 AI 原始快照与工作簿不一致。`);
         }
         const freeze = (value, requireConclusion = false) => {
@@ -198,7 +201,7 @@ globalThis.ReviewStorage = (() => {
     for (const row of backup.records) {
       const record = records.get(row?.key);
       if (!record || snapshots.has(row.key)) invalid();
-      const fields = Review.fields[record.kind];
+      const fields = Review.recordFields(record);
       const read = (snapshot, allowed) => {
         if (!allowed.includes(snapshot?.status) || !snapshot.values || !Array.isArray(snapshot.unknown)
           || new Set(snapshot.unknown).size !== snapshot.unknown.length

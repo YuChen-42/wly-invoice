@@ -117,8 +117,8 @@
     for (const group of data.groups) {
       const matches = group.records.filter(record => {
         if (filter !== "all" && filter !== category(record.draft.status)) return false;
-        const { merchant, products, number, items } = record.draft.values;
-        return !query || [group.name, record.id, record.duplicateGroup, merchant, products, number, items]
+        const { merchant, products, number, items, buyer } = record.draft.values;
+        return !query || [group.name, record.id, record.duplicateGroup, merchant, products, number, items, buyer]
           .some(text => text?.toLocaleLowerCase().includes(query));
       });
       if (!matches.length) continue;
@@ -281,7 +281,7 @@
       label.append(menu);
       form.append(label);
     }
-    for (const field of fields[record.kind]) {
+    for (const field of Review.recordFields(record)) {
       const row = element("div", "field");
       const label = element("label", "field-label", field.header);
       const input = element(field.multiline ? "textarea" : "input");

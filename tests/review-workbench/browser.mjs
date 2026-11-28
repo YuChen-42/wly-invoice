@@ -124,7 +124,7 @@ try {
     const movedBytes = fflate.zipSync(moved);
     const remapped = ReviewWorkbook.open(movedBytes);
     for (const record of remapped.records) {
-      const money = Review.fields[record.kind].at(-1);
+      const money = Review.recordFields(record).find(field => field.money);
       if (!record.draft.values[money.id]) record.draft = Review.update(record, money, "", true);
       if (record.id === "IMG-001-01") record.draft = Review.update(record, Review.fields.screenshot[0], "验收店铺");
       record.draft = Review.confirm(record);
@@ -165,7 +165,7 @@ try {
     const textMoneyBytes = fflate.zipSync(textMoney);
     const textMoneyBook = ReviewWorkbook.open(textMoneyBytes);
     for (const record of textMoneyBook.records) {
-      const money = Review.fields[record.kind].at(-1);
+      const money = Review.recordFields(record).find(field => field.money);
       if (!record.draft.values[money.id]) record.draft = Review.update(record, money, "", true);
       record.draft = Review.confirm(record);
     }

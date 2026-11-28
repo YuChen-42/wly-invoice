@@ -36,7 +36,12 @@ REVIEW_V1_2_LAYOUT = 8
 BUSINESS_LAYOUT = 9
 BUSINESS_REVIEW_LAYOUT = 10
 RECORD_LAYOUT = 11
+BUYER_LAYOUT = 12
+BUYER = '购买方名称'
+BUYER_BASELINE = '初始购买方名称'
 INCLUDE = '是否计入'
+INCLUSION_VALUE = '计入统计值'
+GROUP_CHECK_OFF, GROUP_CHECK_ON = '☐', '☑'
 REPEAT = '重复标识'
 BATCH_NUMBER = '录入批次'
 UNKNOWN_BATCH = '历史批次未知'
@@ -64,11 +69,11 @@ INVOICE_BASELINES = {INCLUDE: '初始是否计入', '发票号码': '初始号�
 SCREEN_HEADERS = (*SCREEN_VISIBLE, *SCREEN_BASELINES.values(), ROW_KEY, CHECKBOX_INDEX,
                   '拆分来源计数', '待识别来源计数')
 INVOICE_HEADERS = (*INVOICE_VISIBLE, *INVOICE_BASELINES.values(), ROW_KEY, CHECKBOX_INDEX)
-EDITABLE = dict.fromkeys(IMAGE_KINDS, SCREEN_BASELINES) | {'invoice': INVOICE_BASELINES}
+EDITABLE = dict.fromkeys(IMAGE_KINDS, SCREEN_BASELINES) | {'invoice': {**INVOICE_BASELINES, BUYER: BUYER_BASELINE}}
 IMAGE_REVIEW_FIELDS = {'merchant': '店铺名称', 'products': '商品名称', 'paid': '实际支付金额'}
 REVIEW_FIELDS = {
     'screenshot': IMAGE_REVIEW_FIELDS,
-    'invoice': {'number': '发票号码', 'items': '项目名称', 'total': '价税合计（小写）'},
+    'invoice': {'number': '发票号码', 'items': '项目名称', 'total': '价税合计（小写）', 'buyer': BUYER},
     'nonstandard': IMAGE_REVIEW_FIELDS,
 }
 FILE_METRICS = (
@@ -212,6 +217,8 @@ def manual_headers(headers, visible, baselines, layout_version, business_layout)
     if business_layout:
         record_fields = (BATCH_NUMBER, DUPLICATE_ISSUE) if layout_version >= RECORD_LAYOUT else ()
         hidden = (RECORD_GROUP,) if record_fields else ()
+        if layout_version >= BUYER_LAYOUT:
+            hidden += (INCLUSION_VALUE,)
         return (*visible, *review, *record_fields, *headers[width:], *hidden)
     return (*[header for header in visible if header != BUSINESS_TYPE], *review,
             *[header for header in headers[width:] if header != baselines[BUSINESS_TYPE]])
@@ -237,7 +244,11 @@ def invoice_id(entry):
 
 def invoice_headers(layout_version, business_layout=False):
     if layout_version >= MANUAL_LAYOUT:
-        return manual_headers(INVOICE_HEADERS, INVOICE_VISIBLE, INVOICE_BASELINES, layout_version, business_layout)
+        headers = manual_headers(INVOICE_HEADERS, INVOICE_VISIBLE, INVOICE_BASELINES, layout_version, business_layout)
+        if layout_version >= BUYER_LAYOUT and business_layout:
+            end = headers.index(DUPLICATE_ISSUE) + 1
+            return (*headers[:end], BUYER, *headers[end:], BUYER_BASELINE)
+        return headers
     if layout_version < INVOICE_SUMMARY_LAYOUT:
         return INVOICE
     return (*INVOICE[:5], INVOICE_CHECKBOX, *INVOICE[5:8], '统计计入', *INVOICE[8:12],
@@ -298,6 +309,7 @@ def detail_data(entry, index, order, key, groups):
     else:
         data = {INCLUDE: True, '记录编号': record_id(entry, index), '发票号码': entry['number'],
                 '项目名称': '\n'.join(entry['items'] or ()) or None, '价税合计（小写）': number(entry['amount']),
+                BUYER: entry.get('buyer'),
                 INVOICE_CHECKBOX: '替票' in PurePosixPath(entry['path']).name}
         classification = entry.get('business_type', UNDECIDED)
         remark = None
@@ -480,9 +492,10 @@ def detail_conditions(ws, kind, cols, boxes, width, end, fs, layout_version):
         })
 
     record = ref('记录编号')
+    included = ref(INCLUSION_VALUE if INCLUSION_VALUE in cols else INCLUDE)
     if RECORD_GROUP in cols:
         grouped = f'{ref(RECORD_GROUP)}<>""'
-        condition(cols[INCLUDE], cols[INCLUDE], f'=AND({grouped},{ref(INCLUDE)}=FALSE)', 'excluded_text', True)
+        condition(cols[INCLUDE], cols[INCLUDE], f'=AND({grouped},{included}=FALSE)', 'excluded_text', True)
         condition(cols[INCLUDE], cols[INCLUDE], f'={grouped}', 'group_inclusion', True)
         condition(cols[DUPLICATE_ISSUE], cols[DUPLICATE_ISSUE], f'={ref(DUPLICATE_ISSUE)}<>""', 'issue', True)
     for field, baseline in EDITABLE[kind].items():
@@ -503,7 +516,7 @@ def detail_conditions(ws, kind, cols, boxes, width, end, fs, layout_version):
         substitution = cols['替票状态']
         for state, style in zip(STATES, ('substitution_needed', 'substitution_pending', 'substitution_unneeded')):
             condition(substitution, substitution, f'={ref("替票状态")}="{state}"', style, True)
-    excluded = f'=AND({record}<>"",$A2=FALSE)'
+    excluded = f'=AND({record}<>"",{included}=FALSE)'
     for name in boxes:
         col = cols[name]
         condition(col, col, excluded, 'checkbox_excluded', True)
@@ -580,6 +593,10 @@ def business_sheet(ws, records, fs, kind, layout_version, business_layout, choic
         widths += (36,)
     if layout_version >= RECORD_LAYOUT:
         widths += (18, 34)
+    if BUYER in headers:
+        widths += (32,)
+        styles[BUYER] = 'items'
+        wrap += (BUYER,)
     boxes = checkbox_fields(kind)
     styles.update(dict.fromkeys(boxes, 'checkbox'))
     cols = {name: index for index, name in enumerate(headers)}
@@ -594,9 +611,12 @@ def business_sheet(ws, records, fs, kind, layout_version, business_layout, choic
             first, last = GROUP_HEADER_ROW + 1, GROUP_HEADER_ROW + len(choices)
             selection = f'VLOOKUP([@[{RECORD_GROUP}]],\'统计总览\'!$A${first}:$B${last},2,FALSE)'
             raw = f'IF([@[{RECORD_GROUP}]]="",{raw},IF({selection}="{GROUP_HISTORY}",{raw},{selection}=[@[记录编号]]))'
-        formulas[cols[field]] = (
-            f'=IF([@[记录编号]]="","",{raw})'
-        )
+        if field == INCLUDE and INCLUSION_VALUE in cols:
+            formulas[cols[INCLUSION_VALUE]] = f'=IF([@[记录编号]]="","",{raw})'
+            included = f'[@[{INCLUSION_VALUE}]]'
+            raw = (f'IF([@[{RECORD_GROUP}]]="",{included},'
+                   f'IF({included},"{GROUP_CHECK_ON}","{GROUP_CHECK_OFF}"))')
+        formulas[cols[field]] = f'=IF([@[记录编号]]="","",{raw})'
         ws.write_string(0, col, checkbox_value_column(field))
     ws.set_column(len(headers), max(storage.values()), None, None, {'hidden': True})
     detail_sheet(ws, headers, widths, records, table, 1, fs, formulas, styles)
@@ -606,7 +626,8 @@ def business_sheet(ws, records, fs, kind, layout_version, business_layout, choic
         splits = Counter(record['entry']['id'] for record in records if not record['order'])
         unknown = Counter(record['entry']['id'] for record in records if record['cells']['平台名称'] == '待识别平台')
 
-    review_columns = {**REVIEW_FIELDS[kind], 'status': REVIEW, 'id': '记录编号'} if REVIEW in cols else {}
+    review_columns = {field: header for field, header in {**REVIEW_FIELDS[kind], 'status': REVIEW, 'id': '记录编号'}.items()
+                      if header in cols} if REVIEW in cols else {}
     for row, record in enumerate(records, 1):
         entry, index, order, data = (record[name] for name in ('entry', 'index', 'order', 'cells'))
         if review_columns:
@@ -629,6 +650,10 @@ def business_sheet(ws, records, fs, kind, layout_version, business_layout, choic
         data.update(cache)
         data[CHECKBOX_INDEX] = row
         cache.update({name: data[name] for name in boxes})
+        if INCLUSION_VALUE in cols:
+            cache[INCLUSION_VALUE] = data[INCLUDE]
+            if data.get(RECORD_GROUP):
+                cache[INCLUDE] = GROUP_CHECK_ON if data[INCLUDE] else GROUP_CHECK_OFF
         write_row(ws, row, [data.get(name) for name in headers], formulas,
                   {cols[name]: value for name, value in cache.items()}, styles, fs)
         height = 26
@@ -720,6 +745,7 @@ def verify_dashboard(formulas, rows, files, modern=False):
 
 def summary_sheet(ws, result, orders, invoices, fs):
     modern = is_business_layout(result)
+    included = INCLUSION_VALUE if result['layout_version'] >= BUYER_LAYOUT else INCLUDE
 
     def image_formula(expression):
         if modern:
@@ -778,8 +804,8 @@ def summary_sheet(ws, result, orders, invoices, fs):
 
     screenshot_amount = '实际支付金额'
     invoice_amount = '价税合计（小写）'
-    screen_valid = 'ScreenshotRows[是否计入],TRUE,ScreenshotRows[订单拆分状态],"正常"'
-    invoice_valid = 'InvoiceRows[是否计入],TRUE,InvoiceRows[记录编号],"<>"'
+    screen_valid = f'ScreenshotRows[{included}],TRUE,ScreenshotRows[订单拆分状态],"正常"'
+    invoice_valid = f'InvoiceRows[{included}],TRUE,InvoiceRows[记录编号],"<>"'
     screen_status = 'ScreenshotRows[替票状态]'
     screen_paid = f'ScreenshotRows[{screenshot_amount}]'
     invoice_paid = f'InvoiceRows[{invoice_amount}]'
@@ -818,7 +844,7 @@ def summary_sheet(ws, result, orders, invoices, fs):
     metric(18, invoice_panel, '发票总金额', '=SUM(R16,R17)', invoice_total, money=True)
     missing_invoices = sum(not isinstance(record[invoice_amount], (int, float)) for record in selected_invoices)
     metric(19, invoice_panel, '发票金额待补齐数量',
-           f'=SUMPRODUCT(--(InvoiceRows[是否计入]=TRUE),--(InvoiceRows[记录编号]<>""),--(ISNUMBER({invoice_paid})=FALSE))',
+           f'=SUMPRODUCT(--(InvoiceRows[{included}]=TRUE),--(InvoiceRows[记录编号]<>""),--(ISNUMBER({invoice_paid})=FALSE))',
            missing_invoices)
 
     band(8, full, '核心金额')
@@ -841,7 +867,7 @@ def summary_sheet(ws, result, orders, invoices, fs):
         (screen_panel, orders, 'ScreenshotRows', '图片订单' if modern else '截图订单', screenshot_amount),
         (invoice_panel, invoices, 'InvoiceRows', '标准发票', invoice_amount),
     ]:
-        criteria = f'{table}[是否计入],FALSE,{table}[记录编号],"<>"'
+        criteria = f'{table}[{included}],FALSE,{table}[记录编号],"<>"'
         excluded = [record for record in rows if record[INCLUDE] is False]
         band(22, columns, f'未计入{label}', 'excluded_section')
         metric(23, columns, '数量', image_formula(f'COUNTIFS({criteria})') if table == 'ScreenshotRows'

@@ -261,12 +261,12 @@ def verify_page(staging, workbook, result, *, canonical=None):
 def render_full(args, result, staging, output):
     from invoice_data import write_snapshot
     from record_duplicates import assign_records
-    from workbook import RECORD_LAYOUT, canonical_data, render_workbook
+    from workbook import BUYER_LAYOUT, canonical_data, render_workbook
 
     managed = result['managed']
     parse_batch(args, result)
     result.update(workbook_name=WORKBOOK, evidence_dir=EVIDENCE, evidence_kinds=EVIDENCE_KINDS,
-                  review_directory=REVIEW, layout_version=RECORD_LAYOUT, phase='final')
+                  review_directory=REVIEW, layout_version=BUYER_LAYOUT, phase='final')
     manifest = read_json(args.run / 'manifest.json')
     verify_sources(manifest, result)
     archive(result, staging)

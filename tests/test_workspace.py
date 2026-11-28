@@ -16,7 +16,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wly-invoice-organi
 from invoice import MAIN_NS, digest, prepare, read_json, read_ofd, save_json
 from invoice_data import SNAPSHOT, read_snapshot
 from review_workbench import read_preloaded
-from workbook import BATCH_NUMBER, GROUP_HEADER_ROW, GROUP_NONE, INCLUDE, RECORD_GROUP, UNKNOWN_BATCH
+from workbook import (
+    BATCH_NUMBER, BUYER, BUYER_BASELINE, GROUP_CHECK_OFF, GROUP_CHECK_ON, GROUP_HEADER_ROW, GROUP_NONE,
+    INCLUDE, INCLUSION_VALUE, RECORD_GROUP, UNKNOWN_BATCH,
+)
 from workbook_history import Styles, Workbook
 from workspace import (
     EVIDENCE, FULL, INCREMENTAL, INCREMENTAL_RUN, OUTPUT, PROCESSED, REVIEW, RUN, WORKBOOK,
@@ -348,6 +351,33 @@ class ManagedWorkspaceTest(unittest.TestCase):
                  *sorted(path for path in (self.output / EVIDENCE).rglob('*') if path.is_file()))
         return {str(file.relative_to(self.output)): digest(file) for file in paths}
 
+    def test_invoice_buyer_in_review_and_incremental_history(self):
+        self.image(self.source / '票.png')
+        source, = self.begin()['files']
+        parsed = {'number': '00101', 'items': ['纸张'], 'amount': '20', 'buyer': '原购买单位'}
+        kinds = {source['id']: {'kind': 'invoice'}}
+        commit_run(self.parse({source['id']: parsed}, kinds))
+        master = self.output / WORKBOOK
+        book = Workbook(master.read_bytes())
+        sheet = book.sheets['invoice']
+        self.assertEqual(sheet.get(2, BUYER), '原购买单位')
+        cell_value(sheet.cells[sheet.columns[BUYER] + '2'], '核对后的购买单位', 'inlineStr')
+        master.write_bytes(book.package.write())
+
+        self.image(self.incoming / '补录票.png')
+        source, = self.begin('incremental')['files']
+        report = commit_run(self.parse({source['id']: {**parsed, 'buyer': None}},
+                                     {source['id']: {'kind': 'invoice'}}))
+        self.assertIn('购买方名称待人工核实', report['files'][0]['issues'])
+        sheet = Workbook(master.read_bytes()).sheets['invoice']
+        self.assertEqual([sheet.get(2, BUYER), sheet.get(2, BUYER_BASELINE)],
+                         ['核对后的购买单位', '原购买单位'])
+        self.assertIsNone(sheet.get(3, BUYER))
+        self.assertEqual([sheet.get(i, INCLUDE) for i in sheet.records], [GROUP_CHECK_ON, GROUP_CHECK_OFF])
+        review = read_preloaded(self.output / REVIEW / '发票审核.html')['records']
+        self.assertEqual([(r['original']['buyer'], r['values']['buyer']) for r in review],
+                         [('原购买单位', '核对后的购买单位'), (None, None)])
+
     def test_continuous_batches_keep_unique_keys_and_validate_only_new_rows(self):
         from incremental import BATCH_FOLDER, BATCH_WORKBOOK, merge_records
 
@@ -522,7 +552,9 @@ class ManagedWorkspaceTest(unittest.TestCase):
         master_book = Workbook(master.read_bytes())
         detail = master_book.sheets['screenshot']
         rows = {identity: index for index, identity in detail.records.items()}
-        self.assertEqual({identifier for identifier, index in rows.items() if detail.get(index, INCLUDE) == '1'},
+        self.assertEqual({identifier for identifier, index in rows.items() if detail.get(index, INCLUSION_VALUE) == '1'},
+                         {'IMG-002-01', 'IMG-001-03'})
+        self.assertEqual({identifier for identifier, index in rows.items() if detail.get(index, INCLUDE) == GROUP_CHECK_ON},
                          {'IMG-002-01', 'IMG-001-03'})
         self.assertEqual([detail.get(rows[f'IMG-{source:03}-01'], BATCH_NUMBER) for source in range(1, 6)],
                          ['第1批', '第1批', '第2批', '第3批', '第4批'])
@@ -551,7 +583,7 @@ class ManagedWorkspaceTest(unittest.TestCase):
         self.assertEqual(report['unmatched_duplicate_records'], ['NSR-002', 'NSR-003', 'NSR-005'])
         self.assertEqual(len(report['duplicate_source_groups']), 1)
         detail = Workbook((self.output / WORKBOOK).read_bytes()).sheets['nonstandard']
-        self.assertEqual([detail.get(i, INCLUDE) for i in detail.records], ['1', '0', '0', '0', '0'])
+        self.assertEqual([detail.get(i, INCLUSION_VALUE) for i in detail.records], ['1', '0', '0', '0', '0'])
 
     def test_empty_and_lock_only_append_are_successful_without_version(self):
         import json
@@ -611,7 +643,7 @@ class ManagedWorkspaceTest(unittest.TestCase):
         self.assertIn('INV-001, INV-002', warning)
         detail = Workbook((self.output / WORKBOOK).read_bytes()).sheets['invoice']
         self.assertEqual([detail.get(i, BATCH_NUMBER) for i in detail.records], [UNKNOWN_BATCH, UNKNOWN_BATCH, '第2批'])
-        self.assertEqual([detail.get(i, INCLUDE) for i in detail.records], ['1', '1', '0'])
+        self.assertEqual([detail.get(i, INCLUSION_VALUE) for i in detail.records], ['1', '1', '0'])
         self.assertEqual(result['duplicate_groups'][0]['members'], ['INV-001', 'INV-002', 'INV-003'])
 
         (self.output / SNAPSHOT).unlink()
@@ -621,7 +653,7 @@ class ManagedWorkspaceTest(unittest.TestCase):
         self.assertEqual(recovered['last_batch'], 3)
         self.assertEqual(recovered['duplicate_groups'][0]['members'], ['INV-001', 'INV-002', 'INV-003', 'INV-004'])
         detail = Workbook((self.output / WORKBOOK).read_bytes()).sheets['invoice']
-        self.assertEqual([detail.get(i, INCLUDE) for i in detail.records], ['1', '1', '0', '0'])
+        self.assertEqual([detail.get(i, INCLUSION_VALUE) for i in detail.records], ['1', '1', '0', '0'])
 
     def test_single_screenshot_adds_every_order_even_with_missing_amount(self):
         self.complete_with_invoice()
