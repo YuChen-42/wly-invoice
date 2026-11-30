@@ -401,18 +401,22 @@ def write_group_choices(ws, choices, fs):
     ws.set_column('AD:AD', None, None, {'hidden': True})
 
 
-def detail_sheet(ws, headers, widths, records, table, freeze, fs, formulas, styles):
+def detail_sheet(ws, headers, widths, records, table, freeze, fs, formulas, styles, extra_columns=()):
     ws.hide_gridlines(2)
     ws.freeze_panes(1, freeze)
     ws.set_landscape()
     ws.fit_to_pages(1, 0)
     ws.repeat_rows(0)
-    ws.print_area(0, 0, max(1, len(records)), len(widths) - 1)
+    ws.print_area(0, 0, max(1, len(records)), len(headers if extra_columns else widths) - 1)
     ws.set_default_row(26)
     ws.set_row(0, 28)
-    ws.set_column(len(widths), len(headers) - 1, None, None, {'hidden': True})
+    extra_start = len(headers) - len(extra_columns)
+    if not extra_columns or extra_start > len(widths):
+        ws.set_column(len(widths), extra_start - 1, None, None, {'hidden': True})
     for index, width in enumerate(widths):
         ws.set_column(index, index, width, fs[styles.get(index, 'text')])
+    for index, (_, width) in enumerate(extra_columns, extra_start):
+        ws.set_column(index, index, width, fs['text'])
     columns = [{'header': label, 'header_format': fs['header'],
                 'format': fs[f"detail_{styles.get(index, 'text')}"],
                 **({'formula': formulas[index]} if index in formulas else {})}
@@ -575,7 +579,7 @@ def checkbox_value_column(field):
     return f'{field}控件值'
 
 
-def business_sheet(ws, records, fs, kind, layout_version, business_layout, choices):
+def business_sheet(ws, records, fs, kind, layout_version, business_layout, choices, extra_columns=()):
     if kind in IMAGE_KINDS:
         headers, table = screenshot_headers(layout_version, business_layout), IMAGE_TABLES[kind]
         widths = ((12, 28, 44, 18, 17, 16, 16, 18, 17, 18, 15, 22, 33, 34) if business_layout
@@ -597,6 +601,7 @@ def business_sheet(ws, records, fs, kind, layout_version, business_layout, choic
         widths += (32,)
         styles[BUYER] = 'items'
         wrap += (BUYER,)
+    headers += tuple(name for name, _ in extra_columns)
     boxes = checkbox_fields(kind)
     styles.update(dict.fromkeys(boxes, 'checkbox'))
     cols = {name: index for index, name in enumerate(headers)}
@@ -619,7 +624,7 @@ def business_sheet(ws, records, fs, kind, layout_version, business_layout, choic
         formulas[cols[field]] = f'=IF([@[记录编号]]="","",{raw})'
         ws.write_string(0, col, checkbox_value_column(field))
     ws.set_column(len(headers), max(storage.values()), None, None, {'hidden': True})
-    detail_sheet(ws, headers, widths, records, table, 1, fs, formulas, styles)
+    detail_sheet(ws, headers, widths, records, table, 1, fs, formulas, styles, extra_columns)
     detail_conditions(ws, kind, cols, boxes, len(widths), max(1, min(len(records) + 1000, 1048575)), fs, layout_version)
 
     if kind in IMAGE_KINDS:

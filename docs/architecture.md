@@ -17,6 +17,7 @@
 | Initialization | `initialization.py` 创建任务目录并校验原件副本。 |
 | Full Processing | `invoice.py` 扫描、分类、校验、归档证据及生成完整结果。 |
 | Incremental Processing | `incremental.py` 独立验证本批暂存表，合并结构化历史及新增记录，然后重新生成并整套发布。 |
+| Historical Dedup | `historical_dedup.py` 确认有序 XLSX 来源、按票号合并并校验发布。 `historical_template.py` 将重算结果写入所选基准的 OOXML 模板。 |
 
 完整整理与补录使用各自的临时运行目录和发布逻辑。任务结果中的 `.invoice-data.json` 记录与完成表对应的业务数据和稳定来源身份。补录从当前完成表读取人工修改，并使用同一套字段映射、渲染和验证函数生成最终工作簿。
 

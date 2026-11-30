@@ -316,11 +316,13 @@ globalThis.ReviewWorkbook = (() => {
       path: partTarget(BOOK, rels.get(node.getAttributeNS(R, "id")), "worksheet"),
     }));
     const visible = sheets.filter(sheet => sheet.state === "visible").map(sheet => sheet.name);
-    const expected = visible.length === 5 ? [...names, sheetNames.nonstandard] : names;
+    const historical = visible.length === 6 && visible.at(-1) === "汇总来源";
+    const expected = visible.length >= 5 ? [...names, sheetNames.nonstandard] : names;
+    if (historical) expected.push("汇总来源");
     check(sheets.length >= 4 && new Set(sheets.map(sheet => sheet.path)).size === sheets.length
       && new Set(sheets.map(sheet => sheet.name)).size === sheets.length
       && visible.length === expected.length && visible.every((name, index) => name === expected[index]),
-    "工作簿必须保留 Skill 生成的四张或五张可见工作表及原有顺序。");
+    "工作簿必须保留 Skill 生成的明细、总览及原有顺序。");
     for (const sheet of sheets) check(Object.hasOwn(parts, sheet.path), `工作簿缺少「${sheet.name}」。`);
     const stringsRel = [...rels.values()].find(rel => rel.getAttribute("Type") === `${R}/sharedStrings`);
     const stringsPath = stringsRel ? partTarget(BOOK, stringsRel, "sharedStrings") : null;
@@ -342,7 +344,7 @@ globalThis.ReviewWorkbook = (() => {
         groupSelections.set(id, {cell, value});
       }
     }
-    const book = { parts, doc, sheets, stringsPath, strings, summary, summaryDoc, groupSelections };
+    const book = { parts, doc, sheets, stringsPath, strings, summary, summaryDoc, groupSelections, historical };
     const details = Object.entries(sheetNames).filter(([, name]) => visible.includes(name))
       .map(([kind, name]) => readDetail(book, sheets.find(sheet => sheet.name === name), kind));
     const all = new Map(details.flatMap(detail => detail.records.map(record => [record.details.key, record])));

@@ -90,6 +90,24 @@ python -B "<Skill>/scripts/workspace.py" "<用户提供的文件夹>"
 
 在 WPS 桌面版打开工作簿并点击明细表中的表单复选框。控件关联独立的 Boolean 单元格。明细表保持可筛选、可排序，排序后控件仍属于原记录。
 
+## 历史发票去重
+
+用已安装 `requirements.txt` 依赖的 Python 3.11+，例如已知工作区的共享 `.venv`。从当前 Skill 定位 `scripts/historical_dedup.py`。脚本返回 JSON，命令中的来源路径使用由候选清单返回的绝对路径。
+
+1. 单 XLSX 调用 `identify`，收到 `ask_historical_dedup` 后询问用户是否去重。用户拒绝即结束。用户同意后调用 `candidates --scan`，只索引该工作区任务的最终完成表。出现 `requires_workspace_root` 时请用户提供根目录，传 `--workspace-root` 重试。
+2. 多 XLSX 直接调用 `candidates`。展示全部有效候选的序号、文件名、绝对路径，并逐项报告 `rejected` 的路径和原因。用户可删除、补充或调整排序。用完整新清单再次调用 `candidates`（不带 `--scan`），展示并确认。对无效文件，先由用户修复、移除或取消，再继续。
+3. 来源清单和顺序确认后，请用户从其中选择基准工作簿。建议选择较新的五表完成表。基准不支持时说明原因并重新选择。清单变化时重新确认清单及基准。无法从所有输入推导唯一工作区时，请用户提供工作区根目录。
+4. 用已确认顺序、所选基准及清单返回的 `confirmation` 调用 `generate`。最终顺序为基准在前，其余来源保持确认时的相对顺序。校验失败时按返回的步骤、文件及原因汇报，必要时重新确认。成功时报告生成路径、基准、各来源路径及行数、总行数、空号数、重复组及行数、最终计入行数及各项金额、默认计入选择和证据不可用明细。
+
+```text
+"<python>" -B -X utf8 "<Skill>/scripts/historical_dedup.py" identify "<单个完成表>"
+"<python>" -B -X utf8 "<Skill>/scripts/historical_dedup.py" candidates "<单个完成表>" --scan
+"<python>" -B -X utf8 "<Skill>/scripts/historical_dedup.py" candidates "<来源一>" "<来源二>"
+"<python>" -B -X utf8 "<Skill>/scripts/historical_dedup.py" generate "<来源一>" "<来源二>" --base "<基准>" --confirmed "<confirmation>"
+```
+
+结果存为 `<工作区>/历史去重结果/历史发票汇总_YYYYMMDD_HHMMSS.xlsx`。发票明细的「来源编号」连到「汇总来源」对应条目，再通过来源 XLSX 链接和原始 Excel 行号核对。「源文件」依然指向原始证据，失效时显示「证据不可用」。使用新版 Skill 随附的 `assets/review-workbench/index.html` 独立导入历史汇总。预览工作区内证据时选择工作区作为证据文件夹，预览工作区外的本地绝对链接时选择该文件所在目录。审核导出的副本保存到原汇总目录，以继续使用其中的相对链接。
+
 ## 审核工作台
 
 使用桌面 Chrome 或 Edge 打开 `commit` 返回的 `review_workbench`，即 `审核页面/发票审核.html`。五表工作簿中三张业务明细都有六项「人工审核情况」。新记录默认「未审核」。补录保持原有分组、搜索和筛选，并按稳定记录编号从同一浏览器迁移历史草稿。Excel 或 WPS 保存的历史字段和审核状态随完成表继承。
