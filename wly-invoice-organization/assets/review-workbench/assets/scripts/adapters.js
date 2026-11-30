@@ -2,16 +2,16 @@
 
 async function ExcelImportAdapter(file, context) {
   const bytes = await file.arrayBuffer();
-  let records;
+  let records, historical;
   try {
-    ({ records } = ReviewWorkbook.open(bytes));
+    ({ records, historical } = ReviewWorkbook.open(bytes));
   } catch (error) {
     throw new Error(`${error.message} 请使用新版 Skill 重新生成，或选择有效的审核完成版。`, { cause: error });
   }
   return {
     bytes, records, context,
     fingerprint: await ReviewStorage.fingerprint(bytes),
-    readEvidence: (record, folder) => ReviewFiles.evidence(record, context.directory, folder),
+    readEvidence: (record, folder) => ReviewFiles.evidence(record, context.directory, folder, historical),
   };
 }
 

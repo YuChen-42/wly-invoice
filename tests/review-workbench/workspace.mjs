@@ -16,10 +16,24 @@ from PIL import Image
 import shutil
 sys.path.insert(0, sys.argv[1])
 from invoice import prepare, save_json
-from workspace import begin_run, commit_run, FULL, INCREMENTAL, INCREMENTAL_RUN, OUTPUT, RUN
+from workspace import begin_run, commit_run, FULL, INCREMENTAL, INCREMENTAL_RUN, OUTPUT, RUN, WORKBOOK
 
 root = Path(sys.argv[2]).resolve()
 task = root / '本月报销'
+if sys.argv[3] == 'historical':
+    from historical_dedup import confirmation, generate
+
+    other = root / '另一期'
+    (other / FULL).mkdir(parents=True)
+    first = task / OUTPUT / WORKBOOK
+    second = other / OUTPUT / WORKBOOK
+    shutil.copytree(first.parent / '证据文件', second.parent / '证据文件')
+    shutil.copyfile(first, second)
+    paths = [second, first]
+    result = generate(paths, first, confirmation(paths))
+    assert result['status'] == 'published', result
+    print(result['output'])
+    sys.exit(0)
 full = sys.argv[3] == 'full'
 mode = 'full' if full else 'incremental'
 run = task / (RUN if full else INCREMENTAL_RUN)
@@ -135,6 +149,30 @@ try {
   assert.equal(await importer.locator("#duplicate-inclusion").inputValue(), "全部不计入");
   assert.deepEqual(errors, []);
   console.log("通过：补录后继承审核和草稿，双入口显示录入批次，切换计入记录及全部排除可保存、导出并重新导入");
+
+  const historical = run("historical");
+  await importer.locator("#workbook-input").setInputFiles(historical);
+  await importer.waitForFunction(() => document.querySelector("#progress")?.textContent.includes("共 4"));
+  await importer.locator("#evidence-input").setInputFiles(root);
+  await importer.locator("#preview-media canvas").waitFor();
+  const historicalChoice = importer.locator("#duplicate-inclusion");
+  assert.equal(await historicalChoice.inputValue(), "INV-001");
+  await historicalChoice.selectOption("INV-003");
+  for (let passed = 1; passed <= 4; passed++) {
+    await importer.locator("#confirm").click();
+    await importer.waitForFunction(expected => document.querySelector("#progress")?.textContent.includes(expected),
+      `已通过 ${passed}`);
+  }
+  const historicalExport = importer.waitForEvent("download");
+  await importer.locator("#export").click();
+  const historicalCopy = join(root, "历史去重结果", "历史审核结果.xlsx");
+  await (await historicalExport).saveAs(historicalCopy);
+  await importer.locator("#workbook-input").setInputFiles(historicalCopy);
+  await importer.waitForFunction(() => document.querySelector("#progress")?.textContent.includes("共 4 · 已通过 4"));
+  assert.equal(await historicalChoice.inputValue(), "INV-003");
+  await importer.locator("#evidence-input").setInputFiles(root);
+  await importer.locator("#preview-media canvas").waitFor();
+  console.log("通过：历史汇总六表导入、跨任务 PDF 预览、审核及重复组选择导出后重新导入");
 } finally {
   await browser?.close();
   await rm(root, { recursive: true, force: true });

@@ -13,7 +13,7 @@ globalThis.ReviewFiles = (() => {
     return segments;
   }
 
-  function evidencePath(target, rootName) {
+  function evidencePath(target, rootName, historical = false) {
     if (!target) throw new Error("工作簿没有指向此记录证据的有效文件超链接。");
     let path;
     try {
@@ -31,12 +31,16 @@ globalThis.ReviewFiles = (() => {
       // A directory handle exposes its name, not its absolute path. Match the complete
       // evidence subtree beneath that named directory, never the basename alone.
       const root = absolute.lastIndexOf(rootName);
+      if (historical && rootName && root >= 0 && root + 1 < absolute.length) {
+        return absolute.slice(root + 1);
+      }
       if (!rootName || root < 0 || !evidenceDirs.includes(absolute[root + 1]) || root + 2 >= absolute.length) {
         throw new Error("旧绝对链接无法映射到已授权结果目录。");
       }
       return absolute.slice(root + 1);
     }
-    return safeSegments(path);
+    // Historical results are one level below the workspace. The chosen folder is the workspace.
+    return safeSegments(historical && path.startsWith("../") ? path.slice(3) : path);
   }
 
   function readFolder(files) {
@@ -59,9 +63,9 @@ globalThis.ReviewFiles = (() => {
     return handle.getFile();
   }
 
-  async function evidence(record, directory, fallback) {
+  async function evidence(record, directory, fallback, historical = false) {
     if (!directory && !fallback) throw new Error("请先选择结果目录或证据文件夹。");
-    const path = evidencePath(record.target, directory?.name || fallback?.name);
+    const path = evidencePath(record.target, directory?.name || fallback?.name, historical);
     const key = path.join("/");
     if (fallback?.paths.has(key)) return fallback.paths.get(key);
     if (!directory) throw new Error("所选证据文件夹中没有链接指向的文件。");
