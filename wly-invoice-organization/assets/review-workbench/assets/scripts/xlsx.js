@@ -274,7 +274,7 @@ globalThis.ReviewWorkbook = (() => {
       cellsById.set(id, { cells, row, index });
     }
     const legacyValidations = validateReviewColumn(parts, sheet, reviewRows);
-    return { ...sheet, records, cellsById, legacyValidations };
+    return { ...sheet, records, cellsById, storageCells, legacyValidations };
   }
 
   function readMeta(book, meta, all) {
@@ -484,16 +484,21 @@ globalThis.ReviewWorkbook = (() => {
         if (base.details.duplicateGroup && typeof record.included === "boolean") {
           const effective = sheet.headers.has("计入统计值");
           const boolean = record.included ? "1" : "0";
-          const outputs = effective
-            ? [["是否计入", "str", record.included ? "☑" : "☐"], ["计入统计值", "b", boolean]]
-            : [["是否计入", "b", boolean]];
-          for (const [header, type, value] of outputs) {
-            const column = sheet.headers.get(header);
-            const cell = cells.get(column);
+          const inclusion = cells.get(sheet.headers.get("是否计入"));
+          const nativeGroup = book.historical && effective && inclusion?.getAttribute("t") === "b";
+          const outputs = [effective && !nativeGroup ? [inclusion, "str", record.included ? "☑" : "☐"]
+            : [inclusion, "b", boolean]];
+          if (effective) outputs.push([cells.get(sheet.headers.get("计入统计值")), "b", boolean]);
+          if (nativeGroup) {
+            const position = Number(readCell(cells.get(sheet.headers.get("控件序号")), book.strings).value) + 1;
+            const storage = sheet.storageCells.get(sheet.headers.get("是否计入控件值") + position);
+            outputs.push([storage, "b", boolean]);
+          }
+          for (const [cell, type, value] of outputs) {
             const cache = child(cell, "v");
             check(child(cell, "f") && cache && cell.getAttribute("t") === type, "重复记录缺少计入公式。");
             if (cache.textContent !== value) {
-              cellsChanged.push([base.details.id, column, cell.cloneNode(true), true]);
+              cellsChanged.push([cell.cloneNode(true), true]);
               cache.textContent = value;
             }
           }
@@ -514,7 +519,7 @@ globalThis.ReviewWorkbook = (() => {
             row.insertBefore(cell, following?.[1] || child(row, "extLst") || null);
           }
           if (cell.getAttribute("t") === "s") sharedRemoved++;
-          cellsChanged.push([base.details.id, column, cell.cloneNode(true)]);
+          cellsChanged.push([cell.cloneNode(true)]);
           writeCell(cell, value, numeric);
         }
       }
@@ -564,8 +569,9 @@ globalThis.ReviewWorkbook = (() => {
       const { cellsChanged, upgradedRules } = changes;
       const originalXml = xml(book.parts, sheet.path);
       const existingCells = new Set([...elements(originalXml, "c")].map(cell => cell.getAttribute("r")));
-      for (const [id, column, before, cachedFormula] of cellsChanged) {
-        const cell = sheet.cellsById.get(id).cells.get(column);
+      const exportedCells = new Map([...elements(sheet.doc, "c")].map(cell => [cell.getAttribute("r"), cell]));
+      for (const [before, cachedFormula] of cellsChanged) {
+        const cell = exportedCells.get(before.getAttribute("r"));
         check(cell && cell.getAttribute("s") === before.getAttribute("s")
           && (cachedFormula ? child(cell, "f")?.textContent === child(before, "f")?.textContent : !child(cell, "f")),
         "导出的识别字段样式或类型已变化。");

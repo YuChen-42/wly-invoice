@@ -39,8 +39,9 @@ from workspace import FULL, INCREMENTAL, LAYOUTS, RUN, INCREMENTAL_RUN, VERSIONS
 
 OUTPUT = '历史去重结果'
 SOURCE_SHEET = '汇总来源'
-SOURCE_HEADERS = ('来源编号', '是否基准文件', '来源 XLSX 文件名', '完整路径')
-PROVENANCE = (('来源编号', 15), ('原始行号', 14))
+WORKBOOK_SOURCE = '来源工作簿编号'
+SOURCE_HEADERS = (WORKBOOK_SOURCE, '是否基准文件', '来源 XLSX 文件名', '完整路径')
+PROVENANCE = ((WORKBOOK_SOURCE, 18), ('原始行号', 14))
 REQUIRED = ('记录编号', '发票号码', '项目名称', '价税合计（小写）', '源文件')
 CORE = 'xl/workbook.xml'
 EXCLUDED = {FULL, *LAYOUTS.values(), INCREMENTAL, VERSIONS, RUN, INCREMENTAL_RUN, OUTPUT,
@@ -289,6 +290,10 @@ def read_source(path, archive, part, page, strings, columns):
     return records
 
 
+def workbook_source_id(index):
+    return f'XLSX-{index:03}'
+
+
 def consolidate(sources, output, root, version):
     layout = invoice_headers(version, True)
     records, by_number, groups, defaults, unavailable = [], defaultdict(list), [], [], []
@@ -296,7 +301,7 @@ def consolidate(sources, output, root, version):
         for record in source:
             row, data = record['row'], record['cells']
             origin = {'path': str(path), 'row': row}
-            data.update({'记录编号': f'INV-{len(records) + 1:03}', '来源编号': f'SRC-{source_index:03}',
+            data.update({'记录编号': f'INV-{len(records) + 1:03}', WORKBOOK_SOURCE: workbook_source_id(source_index),
                          '原始行号': row, RECORD_GROUP: None})
             number = data['发票号码']
             data[REPEAT] = '非重复' if number and number.strip() else '待判断'
@@ -347,9 +352,9 @@ def consolidate(sources, output, root, version):
 
 
 def write_source_sheet(ws, sources, output, root, fs):
-    detail_sheet(ws, SOURCE_HEADERS, (16, 16, 40, 85), sources, 'HistoricalSources', 0, fs, {}, {})
+    detail_sheet(ws, SOURCE_HEADERS, (18, 16, 40, 85), sources, 'HistoricalSources', 0, fs, {}, {})
     for row, (path, _) in enumerate(sources, 1):
-        ws.write_string(row, 0, f'SRC-{row:03}', fs['detail_text'])
+        ws.write_string(row, 0, workbook_source_id(row), fs['detail_text'])
         ws.write_string(row, 1, '是' if row == 1 else '否', fs['detail_text'])
         target = evidence_link_target(output_link(path, output, root))
         require(ws.write_url(row, 2, 'external:' + target, fs['url'], path.name) == 0,
@@ -368,11 +373,12 @@ def render(sources, records, groups, output, root, version, keep_meta):
             fs = formats(book)
             summary, screenshot, invoice, unclassified, nonstandard, source_sheet = (
                 book.add_worksheet(name) for name in (*SHEET_NAMES, SOURCE_SHEET))
-            business_sheet(screenshot, [], fs, 'screenshot', version, True, [])
-            business_sheet(nonstandard, [], fs, 'nonstandard', version, True, [])
+            business_sheet(screenshot, [], fs, 'screenshot', version, True, [], native_group_checks=True)
+            business_sheet(nonstandard, [], fs, 'nonstandard', version, True, [], native_group_checks=True)
             unclassified_sheet(unclassified, [], fs)
-            invoices = business_sheet(invoice, records, fs, 'invoice', version, True, choices, PROVENANCE)
-            summary_sheet(summary, result, [], invoices, fs)
+            invoices = business_sheet(invoice, records, fs, 'invoice', version, True, choices, PROVENANCE,
+                                      native_group_checks=True)
+            summary_sheet(summary, result, [], invoices, fs, native_group_checks=True)
             write_group_choices(summary, choices, fs)
             write_source_sheet(source_sheet, sources, output, root, fs)
             metadata = [(record['cells']['记录编号'], ','.join(record['unknown']))
@@ -413,15 +419,20 @@ def verify_output(path, donor, records, sources, totals, output):
     source_sheet, invoice = pages[SOURCE_SHEET], pages[SHEET_NAMES[2]]
     rows = invoice['rows']
     columns = {field: column for column, field in rows['1'].items() if field}
+    readonly = {columns[INCLUDE] + str(row) for row, record in enumerate(records, 2)
+                if record['cells'][RECORD_GROUP]}
+    require(invoice['disabled_controls'] == readonly
+            and all(invoice['controls'].get(ref) in invoice['formulas'] for ref in readonly),
+            '重复组的「是否计入」必须为链接计入公式的只读复选框')
     for row, (source, _) in enumerate(sources, 2):
         require(source_sheet['rows'][str(row)] == {
-            'A': f'SRC-{row - 1:03}', 'B': '是' if row == 2 else '否', 'C': source.name, 'D': str(source),
+            'A': workbook_source_id(row - 1), 'B': '是' if row == 2 else '否', 'C': source.name, 'D': str(source),
         } and local_link(source_sheet['links'][f'C{row}'], output) == source, f'来源 XLSX 追溯验证失败：{source}')
     require(len(source_sheet['links']) == len(sources), '来源 XLSX 链接数量错误')
     for row, record in enumerate(records, 2):
         data = record['cells']
-        require(all(rows[str(row)].get(columns[field]) == str(data[field]) for field in ('来源编号', '原始行号')),
-                f'「标准发票明细」第 {row} 行的来源编号或原始行号错误')
+        require(all(rows[str(row)].get(columns[field]) == str(data[field]) for field, _ in PROVENANCE),
+                f'「标准发票明细」第 {row} 行的来源工作簿编号或原始行号错误')
         ref = columns['源文件'] + str(row)
         if record['evidence']:
             require(ref in invoice['links'] and local_link(invoice['links'][ref], output) == record['evidence'],

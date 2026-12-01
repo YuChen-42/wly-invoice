@@ -7,13 +7,13 @@ from types import SimpleNamespace
 from zipfile import ZipFile
 
 from lxml import etree as XML
-from xlsxwriter.utility import xl_cell_to_rowcol
+from xlsxwriter.utility import xl_cell_to_rowcol, xl_rowcol_to_cell
 
 from invoice import (
     MAIN_NS as S, REL_ID, checkbox_controls, shared_strings, sheet_notes, sheet_relationships,
     workbook_rows,
 )
-from workbook import REVIEW_META_SHEET, SHEET_NAMES
+from workbook import REVIEW_META_SHEET, SHEET_NAMES, VML_EXCEL
 from workbook_history import Package, Styles, col, rel_path, require, row_no, xml_key
 
 
@@ -397,11 +397,21 @@ def read_pages(data, selected=None, *, package=None):
                     if dxf := rule.attrib.pop('dxfId', None):
                         require(int(dxf) < len(package.xml('xl/styles.xml').find(S + 'dxfs')),
                                 f'「{name}」条件格式样式无效')
+            disabled_controls = set()
+            drawing = sheet.find(S + 'legacyDrawing')
+            if drawing is not None:
+                vml = package.xml(package.related(part, 'vmlDrawing', drawing.get(REL_ID)))
+                for control in vml.findall(f'.//{VML_EXCEL}ClientData[@ObjectType="Checkbox"]'):
+                    disabled = control.findtext(VML_EXCEL + 'Disabled')
+                    if disabled in ('', '1', 'True', 'true'):
+                        column, _, row, *_ = map(int, control.findtext(VML_EXCEL + 'Anchor').split(','))
+                        disabled_controls.add(xl_rowcol_to_cell(row, column))
             pages[name] = {
                 'visible': node.get('state', 'visible') == 'visible', 'rows': workbook_rows(sheet, strings),
                 'formulas': formulas, 'links': links, 'table': header_range,
                 'notes': sheet_notes(archive, part, relationships, with_authors=True),
                 'controls': checkbox_controls(archive, part, sheet, relationships),
+                'disabled_controls': disabled_controls,
                 'validations': xml_key(validations) if validations is not None else None,
                 'conditions': [xml_key(condition) for condition in conditionals],
                 'pane': sheet.find(f'{S}sheetViews/{S}sheetView/{S}pane'),
@@ -424,6 +434,7 @@ def verify_template(data, donor):
         actual = pages[name]
         for field, label in [('rows', '明细值及公式缓存'), ('formulas', '公式'), ('links', '超链接'),
                              ('table', '表格及筛选'), ('notes', 'Notes'), ('controls', '复选框'),
+                             ('disabled_controls', '只读复选框'),
                              ('validations', '数据验证'), ('conditions', '条件格式'), ('visible', '可见性'),
                              ('column_visibility', '可见列和隐藏辅助列'),
                              ('types', '文本、数值与 Boolean 类型')]:

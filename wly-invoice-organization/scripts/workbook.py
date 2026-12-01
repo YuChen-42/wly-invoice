@@ -486,7 +486,7 @@ def detail_formulas(kind):
     }
 
 
-def detail_conditions(ws, kind, cols, boxes, width, end, fs, layout_version):
+def detail_conditions(ws, kind, cols, boxes, width, end, fs, layout_version, native_group_checks=False):
     def ref(name):
         return f'${xl_col_to_name(cols[name])}2'
 
@@ -498,9 +498,10 @@ def detail_conditions(ws, kind, cols, boxes, width, end, fs, layout_version):
     record = ref('记录编号')
     included = ref(INCLUSION_VALUE if INCLUSION_VALUE in cols else INCLUDE)
     if RECORD_GROUP in cols:
-        grouped = f'{ref(RECORD_GROUP)}<>""'
-        condition(cols[INCLUDE], cols[INCLUDE], f'=AND({grouped},{included}=FALSE)', 'excluded_text', True)
-        condition(cols[INCLUDE], cols[INCLUDE], f'={grouped}', 'group_inclusion', True)
+        if not native_group_checks:
+            grouped = f'{ref(RECORD_GROUP)}<>""'
+            condition(cols[INCLUDE], cols[INCLUDE], f'=AND({grouped},{included}=FALSE)', 'excluded_text', True)
+            condition(cols[INCLUDE], cols[INCLUDE], f'={grouped}', 'group_inclusion', True)
         condition(cols[DUPLICATE_ISSUE], cols[DUPLICATE_ISSUE], f'={ref(DUPLICATE_ISSUE)}<>""', 'issue', True)
     for field, baseline in EDITABLE[kind].items():
         if field not in cols:
@@ -579,7 +580,8 @@ def checkbox_value_column(field):
     return f'{field}控件值'
 
 
-def business_sheet(ws, records, fs, kind, layout_version, business_layout, choices, extra_columns=()):
+def business_sheet(ws, records, fs, kind, layout_version, business_layout, choices, extra_columns=(), *,
+                   native_group_checks=False):
     if kind in IMAGE_KINDS:
         headers, table = screenshot_headers(layout_version, business_layout), IMAGE_TABLES[kind]
         widths = ((12, 28, 44, 18, 17, 16, 16, 18, 17, 18, 15, 22, 33, 34) if business_layout
@@ -601,6 +603,8 @@ def business_sheet(ws, records, fs, kind, layout_version, business_layout, choic
         widths += (32,)
         styles[BUYER] = 'items'
         wrap += (BUYER,)
+    if native_group_checks and INCLUSION_VALUE not in headers:
+        headers += (INCLUSION_VALUE,)
     headers += tuple(name for name, _ in extra_columns)
     boxes = checkbox_fields(kind)
     styles.update(dict.fromkeys(boxes, 'checkbox'))
@@ -609,6 +613,7 @@ def business_sheet(ws, records, fs, kind, layout_version, business_layout, choic
     styles = {cols[name]: style for name, style in styles.items()}
     # These links stay stationary when WPS sorts the table and moves the shapes.
     storage = {field: len(headers) + 1 + index for index, field in enumerate(boxes)}
+    choice_rows = {group: row for row, (group, _, _) in enumerate(choices, GROUP_HEADER_ROW + 1)} if native_group_checks else {}
     for field, col in storage.items():
         column = xl_col_to_name(col)
         raw = f'INDEX(${column}$2:${column}${max(2, len(records) + 1)},[@[{CHECKBOX_INDEX}]])'
@@ -619,13 +624,14 @@ def business_sheet(ws, records, fs, kind, layout_version, business_layout, choic
         if field == INCLUDE and INCLUSION_VALUE in cols:
             formulas[cols[INCLUSION_VALUE]] = f'=IF([@[记录编号]]="","",{raw})'
             included = f'[@[{INCLUSION_VALUE}]]'
-            raw = (f'IF([@[{RECORD_GROUP}]]="",{included},'
-                   f'IF({included},"{GROUP_CHECK_ON}","{GROUP_CHECK_OFF}"))')
+            raw = included if native_group_checks else (
+                f'IF([@[{RECORD_GROUP}]]="",{included},IF({included},"{GROUP_CHECK_ON}","{GROUP_CHECK_OFF}"))')
         formulas[cols[field]] = f'=IF([@[记录编号]]="","",{raw})'
         ws.write_string(0, col, checkbox_value_column(field))
     ws.set_column(len(headers), max(storage.values()), None, None, {'hidden': True})
     detail_sheet(ws, headers, widths, records, table, 1, fs, formulas, styles, extra_columns)
-    detail_conditions(ws, kind, cols, boxes, len(widths), max(1, min(len(records) + 1000, 1048575)), fs, layout_version)
+    detail_conditions(ws, kind, cols, boxes, len(widths), max(1, min(len(records) + 1000, 1048575)), fs,
+                      layout_version, native_group_checks)
 
     if kind in IMAGE_KINDS:
         splits = Counter(record['entry']['id'] for record in records if not record['order'])
@@ -657,7 +663,7 @@ def business_sheet(ws, records, fs, kind, layout_version, business_layout, choic
         cache.update({name: data[name] for name in boxes})
         if INCLUSION_VALUE in cols:
             cache[INCLUSION_VALUE] = data[INCLUDE]
-            if data.get(RECORD_GROUP):
+            if data.get(RECORD_GROUP) and not native_group_checks:
                 cache[INCLUDE] = GROUP_CHECK_ON if data[INCLUDE] else GROUP_CHECK_OFF
         write_row(ws, row, [data.get(name) for name in headers], formulas,
                   {cols[name]: value for name, value in cache.items()}, styles, fs)
@@ -671,12 +677,19 @@ def business_sheet(ws, records, fs, kind, layout_version, business_layout, choic
         ws.set_row(row, height)
         for name in boxes:
             col = cols[name]
-            ws.write_boolean(row, storage[name], data[name])
-            if name == INCLUDE and data.get(RECORD_GROUP):
+            group = data.get(RECORD_GROUP) if name == INCLUDE else None
+            if group and native_group_checks:
+                # Bind the read-only control to a stationary formula so it still tracks its record after sorting.
+                formula = f'=\'统计总览\'!$B${choice_rows[group]}="{data["记录编号"]}"'
+                ws.write_formula(row, storage[name], formula, None, data[name])
+            else:
+                ws.write_boolean(row, storage[name], data[name])
+            if group and not native_group_checks:
                 continue
             address = xl_rowcol_to_cell(row, storage[name], row_abs=True, col_abs=True)
             # XlsxWriter creates and positions the VML shape. Its checkbox variant is set after close.
-            ws.insert_button(row, col, {'caption': ' ', 'description': f'{address}:{int(data[name])}',
+            disabled = ':disabled' if group else ''
+            ws.insert_button(row, col, {'caption': ' ', 'description': f'{address}:{int(data[name])}{disabled}',
                                          'width': 20, 'height': 17, 'x_offset': round(widths[col] * 3.5 - 7),
                                          'y_offset': 8})
         link(ws, row, cols['源文件'], record['source']['path'], fs)
@@ -748,9 +761,9 @@ def verify_dashboard(formulas, rows, files, modern=False):
             raise ValueError(f'总览统计与文件结果不符: {label}')
 
 
-def summary_sheet(ws, result, orders, invoices, fs):
+def summary_sheet(ws, result, orders, invoices, fs, *, native_group_checks=False):
     modern = is_business_layout(result)
-    included = INCLUSION_VALUE if result['layout_version'] >= BUYER_LAYOUT else INCLUDE
+    included = INCLUSION_VALUE if native_group_checks or result['layout_version'] >= BUYER_LAYOUT else INCLUDE
 
     def image_formula(expression):
         if modern:
@@ -962,13 +975,16 @@ def write_checkbox_forms(template, path):
                     client = shape.find(f'{VML_EXCEL}ClientData[@ObjectType="Button"]')
                     if client is None:
                         continue
-                    address, checked = shape.attrib.pop('alt').split(':')
+                    address, checked, *disabled = shape.attrib.pop('alt').split(':')
                     for attribute in (f'{VML_OFFICE}button', 'fillcolor', 'strokecolor'):
                         del shape.attrib[attribute]
                     shape.set('filled', 'f')
                     shape.set('stroked', 'f')
                     shape.remove(shape.find(f'{VML}fill'))
                     client.set('ObjectType', 'Checkbox')
+                    if disabled:
+                        client.insert(list(client).index(client.find(f'{VML_EXCEL}Anchor')) + 1,
+                                      ElementTree.Element(f'{VML_EXCEL}Disabled'))
                     macro = client.find(f'{VML_EXCEL}FmlaMacro')
                     index = list(client).index(macro)
                     client.remove(macro)

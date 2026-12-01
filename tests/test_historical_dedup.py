@@ -188,9 +188,13 @@ class HistoricalDedupTest(unittest.TestCase):
         cols = {value: column for column, value in detail['rows']['1'].items() if value}
         field = lambda row, name: detail['rows'][str(row)].get(cols[name])
         self.assertEqual([field(row, '是否计入') for row in (2, 3, 4, 5, 6, 9, 10, 11)],
-                         ['☐', '☑', '☐', '☐', '0', '☐', '☑', '☐'])
+                         ['0', '1', '0', '0', '0', '0', '1', '0'])
         self.assertEqual([field(row, '发票号码') for row in (2, 6, 7, 8, 12)], ['0007', '7', '   ', None, '0007 '])
-        self.assertEqual([field(row, '来源编号') for row in (2, 9, 11)], ['SRC-001', 'SRC-002', 'SRC-003'])
+        self.assertEqual([field(row, '来源工作簿编号') for row in (2, 9, 11)], ['XLSX-001', 'XLSX-002', 'XLSX-003'])
+        provenance = pages['汇总来源']['rows']
+        self.assertEqual(provenance['1']['A'], '来源工作簿编号')
+        self.assertEqual([provenance[str(row)]['A'] for row in (2, 3, 4)], ['XLSX-001', 'XLSX-002', 'XLSX-003'])
+        self.assertIn('SRC-002', detail['links'][cols['源文件'] + '3'])
         self.assertEqual([field(row, '原始行号') for row in (2, 5, 9, 11)], ['2', '5', '2', '2'])
         self.assertEqual(field(2, BUYER), '甲')
         self.assertEqual(field(2, '备注'), '保留人工备注')
@@ -198,7 +202,11 @@ class HistoricalDedupTest(unittest.TestCase):
         self.assertEqual(field(2, '人工审核情况'), '修改后确认')
         self.assertEqual(field(2, INVOICE_CHECKBOX), '1')
         self.assertEqual(detail['notes'][cols['发票号码'] + '2']['author'], '复核员')
-        self.assertEqual(detail['controls'].get(cols[INCLUDE] + '2'), None)
+        self.assertIn('A2', detail['disabled_controls'])
+        self.assertNotIn('A6', detail['disabled_controls'])
+        self.assertIn('A6', detail['controls'])
+        self.assertEqual(detail['formulas'][detail['controls']['A2']], "'统计总览'!$B$42=\"INV-001\"")
+        self.assertNotIn(detail['controls']['A6'], detail['formulas'])
         self.assertIn(cols[INVOICE_CHECKBOX] + '2', detail['controls'])
         self.assertEqual(pages[REVIEW_META_SHEET]['rows']['3']['B'], 'INV-007')
         self.assertFalse(pages[REVIEW_META_SHEET]['visible'])
@@ -223,7 +231,12 @@ class HistoricalDedupTest(unittest.TestCase):
         current = fixture(self.root, '新', [('001', 16, False, None)])
         supported = self.generate([current, old], old)
         self.assertEqual(supported['status'], 'published', supported)
-        self.assertNotIn(BUYER, read_pages(Path(supported['output']).read_bytes())[SHEET_NAMES[2]]['rows']['1'].values())
+        pages = read_pages(Path(supported['output']).read_bytes())
+        detail = pages[SHEET_NAMES[2]]
+        self.assertNotIn(BUYER, detail['rows']['1'].values())
+        self.assertEqual([detail['rows'][str(row)]['A'] for row in (2, 3, 4)], ['1', '0', '0'])
+        self.assertEqual(detail['disabled_controls'], {'A2', 'A3', 'A4'})
+        self.assertIn('InvoiceRows[计入统计值]', pages[SHEET_NAMES[0]]['formulas']['R13'])
 
         def remove_controls_and_move_row(book):
             path = 'xl/worksheets/sheet3.xml'
@@ -352,7 +365,7 @@ class HistoricalDedupTest(unittest.TestCase):
         cols = {name: key for key, name in rows['1'].items() if name}
         self.assertEqual(rows['3'][cols['发票号码']], '0002')
         self.assertIsNone(rows['3'][cols[BUYER]])
-        self.assertEqual(rows['3'][cols['来源编号']], 'SRC-002')
+        self.assertEqual(rows['3'][cols['来源工作簿编号']], 'XLSX-002')
 
     def test_saved_hyperlink_base_is_applied_to_source_and_rejected_for_new_relative_links(self):
         source = fixture(self.root, 'A', [('001', 2, True, None)])

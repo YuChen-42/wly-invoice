@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -167,6 +167,18 @@ try {
   await importer.locator("#export").click();
   const historicalCopy = join(root, "历史去重结果", "历史审核结果.xlsx");
   await (await historicalExport).saveAs(historicalCopy);
+  const nativeCaches = await importer.evaluate(bytes => {
+    const book = ReviewWorkbook.open(Uint8Array.from(bytes));
+    const invoice = book.details.find(sheet => sheet.kind === "invoice");
+    return ["INV-001", "INV-003"].map(id => {
+      const { cells } = invoice.cellsById.get(id);
+      const tag = (cell, name) => cell.getElementsByTagNameNS("*", name)[0]?.textContent;
+      const position = Number(tag(cells.get(invoice.headers.get("控件序号")), "v")) + 1;
+      const linked = invoice.storageCells.get(invoice.headers.get("是否计入控件值") + position);
+      return [tag(cells.get(invoice.headers.get("是否计入")), "v"), tag(linked, "v"), Boolean(tag(linked, "f"))];
+    });
+  }, [...await readFile(historicalCopy)]);
+  assert.deepEqual(nativeCaches, [["0", "0", true], ["1", "1", true]]);
   await importer.locator("#workbook-input").setInputFiles(historicalCopy);
   await importer.waitForFunction(() => document.querySelector("#progress")?.textContent.includes("共 4 · 已通过 4"));
   assert.equal(await historicalChoice.inputValue(), "INV-003");
